@@ -492,6 +492,22 @@ describe("ME Gateway WebUI semantic compatibility", () => {
     }
   });
 
+  test("uses the same remaining-width breakpoint for styles, sidebar state and client controls", () => {
+    const source = readFileSync(join(import.meta.dir, "../src/webui/app.js"), "utf8");
+    const query = "(max-width: calc(100vh + 250px))";
+    expect(source).toContain(`const PORTRAIT_LAYOUT = matchMedia("${query}")`);
+    expect(source).toContain('PORTRAIT_LAYOUT.addEventListener("change", closeMobileSidebar)');
+    expect(source).toContain("PORTRAIT_LAYOUT.addListener(closeMobileSidebar)");
+    for (const relative of ["../src/webui/style.css", "../me-client/client.css"]) {
+      const css = readFileSync(join(import.meta.dir, relative), "utf8");
+      expect(css).toContain(`@media ${query} {`);
+      expect(css).not.toContain("@media (orientation: portrait)");
+    }
+    const css = readFileSync(join(import.meta.dir, "../src/webui/style.css"), "utf8");
+    expect(css).toContain("grid-template-columns: 250px minmax(0, 1fr)");
+    expect(css).toContain(".view-tabs .mobile-sidebar-toggle, .mobile-sidebar-backdrop { display: none; }");
+  });
+
   test("closes the portrait sidebar before selecting any Gateway session", () => {
     const gatewaySource = readFileSync(join(import.meta.dir, "../src/webui/app.js"), "utf8");
     expect(gatewaySource).toContain(`function selectWorkspaceAgent(workspaceId, agentId) {

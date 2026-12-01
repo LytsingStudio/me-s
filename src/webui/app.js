@@ -41,7 +41,8 @@ const WINDOW_BORDER_THEME = "theme";
 const WORKSPACE_DISCLOSURE_STORAGE_KEY = "me-gateway.workspace-disclosure.v1";
 const API_ACTIVE = new Set(["Requesting", "Streaming", "Retrying"]);
 const API_SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-const PORTRAIT_LAYOUT = matchMedia("(orientation: portrait)");
+// Keep this query aligned with the shared CSS and the fixed 250px sidebar.
+const PORTRAIT_LAYOUT = matchMedia("(max-width: calc(100vh + 250px))");
 
 const frontendRuntime = globalThis.MeFrontendRuntime;
 if (!frontendRuntime) throw new Error("ME frontend runtime is unavailable");

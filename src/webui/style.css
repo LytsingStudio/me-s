@@ -240,7 +240,7 @@ button { color: inherit; }
 .agent-delete svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
 .agent-delete:hover, .agent-delete:focus-visible { outline: 0; background: var(--danger-bg); color: var(--red); }
 .sidebar-footer { display: flex; width: 100%; min-width: 0; max-width: 100%; flex: 0 0 auto; align-items: center; gap: 10px; padding: 14px 18px; color: var(--dim); border-top: 1px solid var(--border); font: 12px ui-monospace, monospace; }
-.mobile-sidebar-toggle, .mobile-sidebar-backdrop { display: none; }
+.view-tabs .mobile-sidebar-toggle, .mobile-sidebar-backdrop { display: none; }
 .mobile-sidebar-toggle svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; }
 
 .workspace { position: relative; display: grid; grid-template-rows: auto minmax(0, 1fr) auto; min-width: 0; min-height: 0; }
@@ -632,7 +632,7 @@ me-image-gallery figcaption { display: flex; justify-content: flex-end; gap: 8px
   .system-prompt-view { padding-left: 16px; padding-right: 16px; }
 }
 
-@media (orientation: portrait) {
+@media (max-width: calc(100vh + 250px)) {
   html, body { overscroll-behavior: none; }
   .app-shell {
     grid-template-columns: minmax(0, 1fr);

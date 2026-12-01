@@ -260,7 +260,7 @@ html.me-client-window-fullscreen body::after {
   --view-tabs-end-space: 150px;
 }
 
-@media (orientation: portrait) {
+@media (max-width: calc(100vh + 250px)) {
   .me-client-platform-windows .client-window-controls,
   .me-client-platform-linux .client-window-controls { height: 52px; }
 }

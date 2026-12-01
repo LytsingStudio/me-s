@@ -301,7 +301,7 @@ describe("ME Client native adapter", () => {
     expect(css).not.toContain("padding-right: 150px");
     expect(css).toMatch(/\.me-client-platform-linux \.client-window-controls\s*\{[^}]*background: var\(--bg\)/);
     expect(css).toContain(".client-tabs-chrome {");
-    expect(css).toMatch(/@media \(orientation: portrait\)\s*\{[^}]*\.client-window-controls\s*\{ height: 52px/);
+    expect(css).toMatch(/@media \(max-width: calc\(100vh \+ 250px\)\)\s*\{[^}]*\.client-window-controls\s*\{ height: 52px/);
     expect(css).toContain("pointer-events: none;");
     expect(css).toContain("inset: 0;");
     expect(css).not.toContain("backdrop-filter");

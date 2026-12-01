@@ -4151,12 +4151,12 @@ mod tests {
     }
 
     #[test]
-    fn embedded_webui_switches_to_the_mobile_layout_in_portrait() {
+    fn embedded_webui_uses_remaining_width_for_the_mobile_layout() {
         assert!(INDEX_HTML.contains("interactive-widget=resizes-content"));
         assert!(INDEX_HTML.contains("viewport-fit=cover"));
         assert!(INDEX_HTML.contains("mobile-sidebar-toggle"));
         assert!(INDEX_HTML.contains("mobile-sidebar-backdrop"));
-        assert!(STYLE_CSS.contains("@media (orientation: portrait)"));
+        assert!(STYLE_CSS.contains("@media (max-width: calc(100vh + 250px))"));
         assert!(STYLE_CSS.contains("grid-template-rows: auto minmax(0, 1fr)"));
         assert!(STYLE_CSS.contains("transform: translateX(-105%)"));
         assert!(STYLE_CSS.contains("body.mobile-sidebar-open .sidebar"));
@@ -4173,7 +4173,11 @@ mod tests {
         assert!(STYLE_CSS.contains(
             ".transcript { contain: layout paint style; flex: 1; min-height: 0; overflow: auto;"
         ));
-        assert!(APP_JS.contains("const PORTRAIT_LAYOUT = matchMedia(\"(orientation: portrait)\")"));
+        assert!(
+            APP_JS.contains(
+                "const PORTRAIT_LAYOUT = matchMedia(\"(max-width: calc(100vh + 250px))\")"
+            )
+        );
         assert!(APP_JS.contains("agent.title || agent.id"));
     }
 
