@@ -18,7 +18,7 @@ use crate::{
     Result, agent_title,
     agent_toolbox::{self, NativeAgentToolbox},
     compact,
-    config::UNSET_EFFORT,
+    config::{GlobalConfig, UNSET_EFFORT},
     current_time,
     event::{
         AgentKind, AgentTurnState, ApiState, ApiUsage, CompactKind, CompactStage, CompactState,
@@ -498,6 +498,7 @@ const NO_ABORT_TARGET: EventId = EventId::MAX;
 pub struct OrchestratorInputQueue {
     pending: Arc<Mutex<VecDeque<OrchestratorInput>>>,
     abort_target: Arc<AtomicU64>,
+    model_config: Arc<Mutex<Option<Arc<GlobalConfig>>>>,
 }
 
 impl Default for OrchestratorInputQueue {
@@ -505,6 +506,7 @@ impl Default for OrchestratorInputQueue {
         Self {
             pending: Arc::default(),
             abort_target: Arc::new(AtomicU64::new(NO_ABORT_TARGET)),
+            model_config: Arc::default(),
         }
     }
 }
@@ -1181,6 +1183,15 @@ impl AgentRuntime {
             })
             .map_err(|_| "prompt submission revision exhausted")?;
         Ok(previous + 1)
+    }
+
+    pub(crate) fn reload_models(&self, config: Arc<GlobalConfig>) -> Result<()> {
+        *self
+            .input_queue
+            .model_config
+            .lock()
+            .map_err(|_| "model configuration lock is poisoned")? = Some(config);
+        self.wake()
     }
 
     pub fn submit_effort_change(&self, effort: String) -> Result<()> {
@@ -4129,6 +4140,7 @@ fn append_next_input_inner(
     remind_pending_workmap: bool,
     toolboxes: Option<&ToolboxRuntime>,
 ) -> Result<bool> {
+    apply_model_reload(input_queue, effort, edb, models, on_event)?;
     let Some(input) = input_queue.pop()? else {
         return Ok(false);
     };
@@ -4285,6 +4297,7 @@ fn apply_running_inputs_inner(
     if begin_turn_abort_if_requested(input_queue, prompt_id, edb, on_event)? {
         return Ok(true);
     }
+    apply_model_reload(input_queue, effort, edb, models, on_event)?;
     while let Some(input) = input_queue.pop()? {
         match input {
             OrchestratorInput::UserPrompt(content, images) => {
@@ -4349,6 +4362,30 @@ fn begin_turn_abort_if_requested(
     Ok(true)
 }
 
+fn apply_model_reload(
+    input_queue: &OrchestratorInputQueue,
+    effort: &mut Option<String>,
+    edb: &mut EventDataBase,
+    models: &mut ModelRuntime,
+    on_event: &mut dyn FnMut(&EventDataBase) -> Result<()>,
+) -> Result<()> {
+    // Configuration survives input cancellation and is applied only between requests.
+    let config = input_queue
+        .model_config
+        .lock()
+        .map_err(|_| "model configuration lock is poisoned")?
+        .take();
+    let reloaded = config.is_some();
+    if let Some(config) = config {
+        models.reload(&config)?;
+    }
+    let selected = models.active_model().name.clone();
+    if reloaded || latest_model(edb).is_some_and(|name| name != selected) {
+        apply_model_change(&selected, None, effort, edb, models, on_event)?;
+    }
+    Ok(())
+}
+
 fn restore_model_effort(
     effort: &mut Option<String>,
     edb: &EventDataBase,
@@ -4358,7 +4395,13 @@ fn restore_model_effort(
         return Ok(());
     }
     let model = latest_model(edb).ok_or("EDB has no model state")?;
-    models.activate(model)?;
+    let model = if models.model(model).is_some() {
+        model
+    } else {
+        models.default_model()
+    }
+    .to_owned();
+    models.activate(&model)?;
     let restored_effort = latest_effort(edb).ok_or("EDB has no reasoning effort state")?;
     *effort = Some(restored_effort.to_owned());
     Ok(())
@@ -16228,5 +16271,145 @@ for line in sys.stdin:
         assert!(result < first && first < second);
         assert!(edb.events().iter().any(|event| matches!(event, Event::ToolCallResult(result) if result.tool_call_id == sibling && result.state == ToolResultState::Interrupted)));
         agent.supports_edb(&edb).unwrap();
+    }
+
+    #[test]
+    fn model_reload_survives_input_clear_and_rewind_of_a_deleted_preset() {
+        let queue = OrchestratorInputQueue::default();
+        let mut edb = EventDataBase::new();
+        initialize_chatbot_for_test(&mut edb, "high");
+        let anchor = edb.append_user_prompt("keep history").unwrap();
+        let mut models = ModelRuntime::from(unused_model_api());
+        let mut effort = Some("high".into());
+        let next = test_model_config("replacement", &["unset"]);
+        let config = GlobalConfig {
+            version: 1,
+            default_model: next.name.clone(),
+            models: vec![next],
+        };
+        *queue.model_config.lock().unwrap() = Some(Arc::new(config));
+        queue
+            .push(OrchestratorInput::UserPrompt("discard".into(), vec![]))
+            .unwrap();
+        queue.clear().unwrap();
+        apply_model_reload(&queue, &mut effort, &mut edb, &mut models, &mut |_| Ok(())).unwrap();
+        assert_eq!(latest_model(&edb), Some("replacement"));
+        assert_eq!(effort.as_deref(), Some("unset"));
+        assert!(queue.is_empty().unwrap());
+        edb.rewind_to_event(anchor).unwrap();
+        restore_model_effort(&mut effort, &edb, &mut models).unwrap();
+        apply_model_reload(&queue, &mut effort, &mut edb, &mut models, &mut |_| Ok(())).unwrap();
+        assert_eq!(latest_model(&edb), Some("replacement"));
+        assert_eq!(latest_effort(&edb), Some("unset"));
+        assert!(
+            !serde_json::to_string(edb.events())
+                .unwrap()
+                .contains("api_key")
+        );
+    }
+
+    #[test]
+    fn model_reload_preserves_inflight_requests_and_updates_the_next_request() {
+        for kind in ["main-agent", "chatbot"] {
+            for deleted in [false, true] {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let address = listener.local_addr().unwrap();
+                let (started_tx, started_rx) = mpsc::channel();
+                let (release_tx, release_rx) = mpsc::channel();
+                let server = thread::spawn(move || {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let first = read_http_json_request(&mut stream);
+                    assert_eq!(first["model"], "old-engine");
+                    stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"partial\\n\"}}]}\n\n").unwrap();
+                    stream.flush().unwrap();
+                    started_tx.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                    stream.write_all(b"data: {\"choices\":[{\"delta\":{\"content\":\"done\"}}]}\n\ndata: [DONE]\n\n").unwrap();
+                    stream.flush().unwrap();
+                    drop(stream);
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let second = read_http_json_request(&mut stream);
+                    assert_eq!(second["model"], "new-engine");
+                    write_sse_content(&mut stream, "second answer");
+                });
+                let mut initial = test_model_config("old", &["unset", "high"]);
+                initial.base_url = format!("http://{address}");
+                initial.model = "old-engine".into();
+                initial.timeout_seconds = 10;
+                initial.capabilities.context_window = 1_000_000;
+                let mut next = initial.clone();
+                next.model = "new-engine".into();
+                if deleted {
+                    next.name = "replacement".into();
+                }
+                next.capabilities.reasoning_efforts = vec!["unset".into()];
+                let config = GlobalConfig {
+                    version: 1,
+                    default_model: next.name.clone(),
+                    models: vec![next],
+                };
+                let mut models = ModelRuntime::new(vec![initial], "old").unwrap();
+                let mut agent = create(kind, Some("high".into())).unwrap();
+                let mut edb = EventDataBase::new();
+                agent.reconcile_startup(&mut edb, &mut models).unwrap();
+                let mut runtime = AgentRuntime::new(edb, agent, models);
+                runtime.submit_user_prompt("first".into()).unwrap();
+                started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                runtime.reload_models(Arc::new(config)).unwrap();
+                assert!(runtime.api_activity().active);
+                assert!(!runtime.input_queue.abort_requested(0));
+                release_tx.send(()).unwrap();
+                for expected_prompts in 1..=2 {
+                    if expected_prompts == 2 {
+                        runtime.submit_user_prompt("second".into()).unwrap();
+                    }
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    loop {
+                        runtime.poll_edb().unwrap();
+                        let prompts = runtime
+                            .edb_events()
+                            .iter()
+                            .filter(|event| event.is_root_prompt())
+                            .count();
+                        if prompts == expected_prompts
+                            && !runtime.is_advancing()
+                            && latest_agent_turn(runtime.edb_events())
+                                .unwrap()
+                                .is_some_and(|turn| turn.state == AgentTurnState::Completed)
+                        {
+                            break;
+                        }
+                        assert!(
+                            Instant::now() < deadline,
+                            "{kind} did not complete after reload"
+                        );
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                }
+                server.join().unwrap();
+                assert!(runtime.edb_events().iter().all(|event| !matches!(event, Event::ApiStateUpdate(update) if matches!(update.state, ApiState::Interrupted | ApiState::Error | ApiState::Retrying))));
+                let events = runtime
+                    .edb_events()
+                    .iter()
+                    .filter_map(|event| match event {
+                        Event::AssistResponse(response) => Some(response.content.as_str()),
+                        _ => None,
+                    })
+                    .collect::<String>();
+                assert!(events.contains("partial\ndone"));
+                assert!(events.contains("second answer"));
+                assert_eq!(
+                    runtime
+                        .edb_events()
+                        .iter()
+                        .rev()
+                        .find_map(|event| match event {
+                            Event::ModelChanged(changed) => Some(changed.model.as_str()),
+                            _ => None,
+                        }),
+                    Some(if deleted { "replacement" } else { "old" })
+                );
+            }
+        }
     }
 }

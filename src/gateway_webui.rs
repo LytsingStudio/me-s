@@ -354,17 +354,21 @@ fn route(
         (&Method::Get, "/api/gateway/settings") => {
             Ok(json_response(StatusCode(200), &gateway.settings()?))
         }
+        (&Method::Post, "/api/settings/reload") => match gateway.reload_settings() {
+            Ok(settings) => Ok(json_response(StatusCode(200), &settings)),
+            Err(error) => Ok(json_response(
+                StatusCode(400),
+                &json!({"ok":false,"error":format!("重新加载失败：{error}")}),
+            )),
+        },
         (&Method::Post, "/api/gateway/settings") => {
             let settings: GatewaySettings = read_json(request, MAX_BODY_BYTES)?;
             match gateway.save_settings(settings) {
                 Ok(settings) => Ok(json_response(StatusCode(200), &settings)),
-                Err(error) => {
-                    eprintln!("warning: save global settings failed: {error}");
-                    Ok(json_response(
-                        StatusCode(400),
-                        &json!({"ok": false, "error": "无法保存设置"}),
-                    ))
-                }
+                Err(error) => Ok(json_response(
+                    StatusCode(400),
+                    &json!({"ok": false, "error": error.to_string()}),
+                )),
             }
         }
         (method, _) if workspace_proxy_request(&url).is_some() => {

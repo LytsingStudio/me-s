@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::Result;
 
-const GLOBAL_CONFIG_VERSION: u32 = 1;
+pub(crate) const GLOBAL_CONFIG_VERSION: u32 = 1;
 const WORKSPACE_CONFIG_VERSION: u32 = 2;
 const MAX_MODEL_OUTPUT_TOKENS: u64 = 262_144;
 const OUTPUT_TOKEN_PARAMETER_NAMES: [&str; 3] =
@@ -185,7 +185,11 @@ impl GlobalConfig {
             )
             .into());
         }
-        let mut config: Self = toml::from_str(&fs::read_to_string(path)?)?;
+        Self::parse(&fs::read_to_string(path)?)
+    }
+
+    pub(crate) fn parse(source: &str) -> Result<Self> {
+        let mut config: Self = toml::from_str(source)?;
         for model in &mut config.models {
             let mut clamped = false;
             if let Some(max_output_tokens) = model.capabilities.max_output_tokens.as_mut()

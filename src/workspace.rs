@@ -11,7 +11,8 @@ use std::{
 use crate::{
     Result, agent_title,
     config::{
-        ModelConfig, UNSET_EFFORT, WorkspaceConfig, create_private_directory, workspace_config_path,
+        GLOBAL_CONFIG_VERSION, GlobalConfig, ModelConfig, UNSET_EFFORT, WorkspaceConfig,
+        create_private_directory, workspace_config_path,
     },
     event::{
         AgentKind, EdbMutation, Event, EventDataBase, EventId, SystemStaticPromptMode,
@@ -102,7 +103,7 @@ struct AgentEntry {
 struct WorkspaceShared {
     root: PathBuf,
     config: WorkspaceConfig,
-    models: Vec<ModelConfig>,
+    models: Mutex<Arc<GlobalConfig>>,
     agent_creation: Mutex<()>,
     agents: Mutex<Vec<AgentEntry>>,
     revision: AtomicU64,
@@ -196,7 +197,11 @@ impl Workspace {
             shared: Arc::new(WorkspaceShared {
                 root: root.clone(),
                 config,
-                models,
+                models: Mutex::new(Arc::new(GlobalConfig {
+                    version: GLOBAL_CONFIG_VERSION,
+                    default_model: default_model.to_owned(),
+                    models,
+                })),
                 agent_creation: Mutex::new(()),
                 agents: Mutex::new(Vec::new()),
                 revision: AtomicU64::new(0),
@@ -242,10 +247,6 @@ impl Workspace {
 
     pub(crate) fn handle(&self) -> WorkspaceHandle {
         self.handle.clone()
-    }
-
-    pub(crate) fn model_configs(&self) -> &[ModelConfig] {
-        &self.handle.shared.models
     }
 
     pub(crate) fn workspace_path(&self) -> &Path {
@@ -590,6 +591,38 @@ impl WorkspaceHandle {
             .lock()
             .map_err(|_| format!("Agent {id} runtime lock is poisoned"))?;
         operation(&mut runtime)
+    }
+
+    pub(crate) fn model_configs(&self) -> Result<Arc<GlobalConfig>> {
+        self.shared
+            .models
+            .lock()
+            .map(|models| Arc::clone(&models))
+            .map_err(|_| "workspace model configuration lock is poisoned".into())
+    }
+
+    pub(crate) fn apply_global_config(&self, config: GlobalConfig) -> Result<()> {
+        ModelRuntime::validate_config(&config)?;
+        let _creation = self
+            .shared
+            .agent_creation
+            .lock()
+            .map_err(|_| "agent creation lock is poisoned")?;
+        let config = Arc::new(config);
+        let mut current = self
+            .shared
+            .models
+            .lock()
+            .map_err(|_| "workspace model configuration lock is poisoned")?;
+        for (id, runtime) in self.runtime_entries()? {
+            runtime
+                .lock()
+                .map_err(|_| format!("Agent {id} runtime lock is poisoned"))?
+                .reload_models(Arc::clone(&config))?;
+        }
+        *current = config;
+        self.bump_revision();
+        Ok(())
     }
 
     pub fn agent_ids(&self) -> Result<Vec<AgentId>> {
@@ -1379,15 +1412,20 @@ fn build_agent_runtime_inner(
             system_prompt: definition.system_prompt.clone(),
         }
     };
+    let catalog = workspace.model_configs()?;
     let persisted_model = latest_model(&edb).map(str::to_owned);
     let persisted_model_missing = requested_model.is_none()
         && persisted_model.as_deref().is_some_and(|model| {
-            !workspace
-                .shared
+            !catalog
                 .models
                 .iter()
                 .any(|candidate| candidate.name == model)
         });
+    let default_model = if catalog.model(&workspace.shared.config.model).is_some() {
+        workspace.shared.config.model.as_str()
+    } else {
+        catalog.default_model.as_str()
+    };
     let bootstrap_model = requested_model
         .as_deref()
         .or_else(|| {
@@ -1395,8 +1433,8 @@ fn build_agent_runtime_inner(
                 .as_deref()
                 .filter(|_| !persisted_model_missing)
         })
-        .unwrap_or(&workspace.shared.config.model);
-    let mut models = ModelRuntime::new(workspace.shared.models.clone(), bootstrap_model)?;
+        .unwrap_or(default_model);
+    let mut models = ModelRuntime::new(catalog.models.clone(), bootstrap_model)?;
     let effort = requested_effort.unwrap_or_else(|| workspace.shared.config.effort.clone());
     let orchestrator_name = definition.orchestrator.clone();
     let mut orchestrator = orchestrator::create(&orchestrator_name, Some(effort))?;
@@ -1408,7 +1446,7 @@ fn build_agent_runtime_inner(
         .supports_edb(&edb)
         .map_err(|reason| format!("orchestrator {}: {reason}", orchestrator_name))?;
     if persisted_model_missing {
-        apply_model_selection(&mut edb, &mut models, &workspace.shared.config.model, None)?;
+        apply_model_selection(&mut edb, &mut models, default_model, None)?;
     }
     orchestrator.restore(&edb, &mut models)?;
     let restored_len = edb.len();

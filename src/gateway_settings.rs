@@ -48,7 +48,7 @@ impl GatewaySettings {
         Ok(Self::from_global(&updated))
     }
 
-    fn from_global(global: &GlobalConfig) -> Self {
+    pub(crate) fn from_global(global: &GlobalConfig) -> Self {
         Self {
             version: global.version,
             default_model: global.default_model.clone(),
@@ -77,7 +77,7 @@ impl GatewaySettings {
         }
     }
 
-    fn into_global(self, existing: &GlobalConfig) -> Result<GlobalConfig> {
+    pub(crate) fn into_global(self, existing: &GlobalConfig) -> Result<GlobalConfig> {
         if self.version != existing.version {
             return Err(format!(
                 "global settings version changed from {} to {}",
@@ -136,8 +136,7 @@ impl GatewaySettings {
             default_model: self.default_model,
             models,
         };
-        global.validate()?;
-        Ok(global)
+        GlobalConfig::parse(&toml::to_string(&global)?)
     }
 }
 

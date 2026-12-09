@@ -753,6 +753,18 @@ fn route_managed(
                 &json!({"ok": true, "stopping": true}),
             ))
         }
+        (&Method::Post, "/api/settings/apply") => {
+            let result = (|| -> Result<()> {
+                let config: crate::config::GlobalConfig = read_json(request, MAX_COMMAND_BYTES)?;
+                backend.apply_global_config(config)
+            })();
+            Ok(match result {
+                Ok(()) => json_response(StatusCode(200), &json!({"ok":true})),
+                Err(_) => {
+                    json_response(StatusCode(400), &json!({"ok":false,"error":"配置无法应用"}))
+                }
+            })
+        }
         (&Method::Post, "/api/sync")
         | (&Method::Get, "/api/snapshot")
         | (&Method::Post, "/api/command") => operational_route(
@@ -935,6 +947,23 @@ fn operational_route(
             StatusCode(200),
             &json!({"ok": true, "service": "me-webui"}),
         )),
+        (&Method::Post, "/api/settings/reload") => {
+            let result = (|| -> Result<()> {
+                let config =
+                    crate::config::GlobalConfig::load(&crate::config::global_config_path()?)?;
+                let config = crate::model::ModelRuntime::prepare_config(config)?;
+                backend.apply_global_config(config)
+            })();
+            Ok(match result {
+                Ok(()) => json_response(StatusCode(200), &json!({"ok":true})),
+                Err(_) => json_response(
+                    StatusCode(400),
+                    &json!({
+                        "ok":false,"error":"重新加载失败：配置文件格式或内容无效，或配置无法应用；原配置仍在使用"
+                    }),
+                ),
+            })
+        }
         (&Method::Post, "/api/sync") => sync_response(request, backend),
         (&Method::Get, "/api/snapshot") => snapshot_response(backend),
         (&Method::Get, path) if path.starts_with("/api/ui-projections/") => {

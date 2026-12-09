@@ -934,3 +934,224 @@ fn missing_global_configuration_fails_before_gateway_state_or_webui() {
     assert!(!root.join(".me-gateway").exists());
     assert!(!workspace_config_path(&root).exists());
 }
+
+#[test]
+fn settings_save_and_reload_apply_to_all_workspaces_and_reject_bad_files() {
+    let (_temporary, root, config_home) = prepare(true);
+    let path = config_home.join("conf.d/models.toml");
+    let mut config = me::config::GlobalConfig::load(&path).unwrap();
+    config.models.truncate(1);
+    config.default_model = config.models[0].name.clone();
+    config.save(&path).unwrap();
+    let (mut gateway, address) = spawn_gateway(&root, &config_home);
+    let unauthorized = client()
+        .post(format!("{address}/api/settings/reload"))
+        .json(&serde_json::json!({}))
+        .send()
+        .unwrap();
+    assert_eq!(unauthorized.status(), reqwest::StatusCode::UNAUTHORIZED);
+    let cookie = login(&address);
+    for (route, status) in [
+        ("/api/settings/apply", reqwest::StatusCode::NOT_FOUND),
+        (
+            "/api/workspaces/chat/settings/apply",
+            reqwest::StatusCode::BAD_GATEWAY,
+        ),
+    ] {
+        let response = client()
+            .post(format!("{address}{route}"))
+            .header(reqwest::header::COOKIE, &cookie)
+            .json(&serde_json::json!({}))
+            .send()
+            .unwrap();
+        assert_eq!(response.status(), status);
+    }
+    let external = root.parent().unwrap().join("external");
+    fs::create_dir_all(&external).unwrap();
+    let opened = post_json(
+        &address,
+        "/api/gateway/workspaces/open",
+        &cookie,
+        serde_json::json!({"path":external,"initialize":true}),
+    );
+    assert_eq!(opened["ok"], true);
+    let ids = [
+        "chat".to_owned(),
+        opened["workspace_id"].as_str().unwrap().to_owned(),
+    ];
+    let get_models = |id: &str| -> serde_json::Value {
+        client()
+            .get(format!("{address}/api/workspaces/{id}/snapshot"))
+            .header(reqwest::header::COOKIE, &cookie)
+            .send()
+            .unwrap()
+            .json()
+            .unwrap()
+    };
+    let mut settings: serde_json::Value = client()
+        .get(format!("{address}/api/gateway/settings"))
+        .header(reqwest::header::COOKIE, &cookie)
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    let mut added = settings["models"][0].clone();
+    added["name"] = "added-live".into();
+    added["original_name"] = serde_json::Value::Null;
+    settings["models"].as_array_mut().unwrap().push(added);
+    let saved = post_json(&address, "/api/gateway/settings", &cookie, settings);
+    assert_eq!(saved["models"].as_array().unwrap().len(), 2, "{saved}");
+    for id in &ids {
+        let snapshot = get_models(id);
+        assert!(
+            snapshot["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|model| model["name"] == "added-live")
+        );
+        assert!(!snapshot.to_string().contains("gateway-visible-inline-key"));
+    }
+    let valid_bytes = fs::read(&path).unwrap();
+    fs::write(&path, "[broken\napi_key = 'must-not-leak'").unwrap();
+    let failed = post_json(
+        &address,
+        "/api/settings/reload",
+        &cookie,
+        serde_json::json!({}),
+    );
+    assert_eq!(failed["ok"], false);
+    assert!(failed["error"].as_str().unwrap().contains("重新加载失败"));
+    assert!(!failed.to_string().contains("must-not-leak"));
+    for id in &ids {
+        assert!(
+            get_models(id)["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|model| model["name"] == "added-live")
+        );
+    }
+    // A valid editor save can repair a malformed file using the last valid configuration.
+    let repaired = post_json(&address, "/api/gateway/settings", &cookie, saved.clone());
+    assert!(repaired.get("error").is_none(), "{repaired}");
+    assert_eq!(fs::read(&path).unwrap(), valid_bytes);
+    let mut reloaded = me::config::GlobalConfig::load(&path).unwrap();
+    let mut replacement = reloaded.models[0].clone();
+    replacement.name = "file-default".into();
+    reloaded.default_model = replacement.name.clone();
+    reloaded.models = vec![replacement];
+    reloaded.save(&path).unwrap();
+    let applied = post_json(
+        &address,
+        "/api/settings/reload",
+        &cookie,
+        serde_json::json!({}),
+    );
+    assert_eq!(applied["default_model"], "file-default", "{applied}");
+    for id in &ids {
+        let snapshot = get_models(id);
+        assert_eq!(snapshot["models"].as_array().unwrap().len(), 1);
+        assert_eq!(snapshot["models"][0]["name"], "file-default");
+    }
+    let before = fs::read(&path).unwrap();
+    let mut invalid = applied;
+    invalid["default_model"] = "missing".into();
+    let rejected = post_json(&address, "/api/gateway/settings", &cookie, invalid);
+    assert_eq!(rejected["ok"], false);
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert_eq!(get_models("chat")["models"][0]["name"], "file-default");
+    stop_gateway(&mut gateway);
+}
+
+#[test]
+fn direct_webui_reload_requires_authentication_and_preserves_valid_configuration() {
+    let (_temporary, root, config_home) = prepare(true);
+    let path = config_home.join("conf.d/models.toml");
+    let mut config = me::config::GlobalConfig::load(&path).unwrap();
+    config.models.truncate(1);
+    config.default_model = config.models[0].name.clone();
+    config.save(&path).unwrap();
+    workspace_bootstrap::create(&root, &config.default_model).unwrap();
+    let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = reservation.local_addr().unwrap().port();
+    assert_ne!(port, 38200);
+    drop(reservation);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_me-s"))
+        .args(["--no-tui", "--webui-passkey", "secret", "--webui-port"])
+        .arg(port.to_string())
+        .current_dir(&root)
+        .env("ME_CONFIG_HOME", &config_home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            if line.starts_with("WebUI: ") {
+                let _ = sender.send(());
+                break;
+            }
+        }
+    });
+    receiver.recv_timeout(Duration::from_secs(20)).unwrap();
+    let address = format!("http://127.0.0.1:{port}");
+    assert_eq!(
+        client()
+            .post(format!("{address}/api/settings/reload"))
+            .json(&serde_json::json!({}))
+            .send()
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::UNAUTHORIZED
+    );
+    let cookie = login(&address);
+    assert_eq!(
+        client()
+            .post(format!("{address}/api/settings/apply"))
+            .header(reqwest::header::COOKIE, &cookie)
+            .json(&serde_json::json!({}))
+            .send()
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::NOT_FOUND
+    );
+    config.models[0].name = "direct-reloaded".into();
+    config.default_model = "direct-reloaded".into();
+    config.save(&path).unwrap();
+    assert_eq!(
+        post_json(
+            &address,
+            "/api/settings/reload",
+            &cookie,
+            serde_json::json!({})
+        )["ok"],
+        true
+    );
+    let snapshot = || -> serde_json::Value {
+        client()
+            .get(format!("{address}/api/snapshot"))
+            .header(reqwest::header::COOKIE, &cookie)
+            .send()
+            .unwrap()
+            .json()
+            .unwrap()
+    };
+    assert_eq!(snapshot()["models"][0]["name"], "direct-reloaded");
+    let invalid = "[invalid\napi_key = 'must-not-leak'";
+    fs::write(&path, invalid).unwrap();
+    let failed = post_json(
+        &address,
+        "/api/settings/reload",
+        &cookie,
+        serde_json::json!({}),
+    );
+    assert_eq!(failed["ok"], false);
+    assert!(!failed.to_string().contains("must-not-leak"));
+    assert_eq!(snapshot()["models"][0]["name"], "direct-reloaded");
+    assert_eq!(fs::read_to_string(&path).unwrap(), invalid);
+    stop_gateway(&mut child);
+}

@@ -97,6 +97,7 @@ pub struct Gateway {
     root: PathBuf,
     me_s: PathBuf,
     global_config: PathBuf,
+    settings: Mutex<GlobalConfig>,
     state: Mutex<GatewayState>,
     processes: Mutex<HashMap<String, ManagedProcess>>,
     notices: Mutex<VecDeque<GatewayNotice>>,
@@ -124,6 +125,7 @@ impl Gateway {
             root: root.clone(),
             me_s,
             global_config,
+            settings: Mutex::new(global),
             state: Mutex::new(GatewayState::default()),
             processes: Mutex::new(HashMap::from([(BUILTIN_WORKSPACE_ID.to_owned(), builtin)])),
             notices: Mutex::new(VecDeque::new()),
@@ -579,11 +581,76 @@ impl Gateway {
     }
 
     pub fn settings(&self) -> Result<GatewaySettings> {
-        GatewaySettings::load(&self.global_config)
+        let settings = self.settings.lock().map_err(|_| "设置暂不可用")?;
+        Ok(GatewaySettings::from_global(&settings))
     }
 
     pub fn save_settings(&self, settings: GatewaySettings) -> Result<GatewaySettings> {
-        settings.save(&self.global_config)
+        let mut current = self.settings.lock().map_err(|_| "设置暂不可用")?;
+        let updated = settings
+            .into_global(&current)
+            .map_err(|_| "设置格式或内容无效，原配置未更改")?;
+        let effective = crate::model::ModelRuntime::prepare_config(updated.clone())
+            .map_err(|_| "设置无法应用，原配置未更改")?;
+        updated
+            .save(&self.global_config)
+            .map_err(|_| "无法保存配置文件，原配置未更改")?;
+        *current = updated;
+        self.apply_model_config(&effective)
+            .map_err(|error| format!("配置已保存，但{error}"))?;
+        Ok(GatewaySettings::from_global(&current))
+    }
+
+    pub fn reload_settings(&self) -> Result<GatewaySettings> {
+        let mut current = self.settings.lock().map_err(|_| "设置暂不可用")?;
+        let updated = GlobalConfig::load(&self.global_config)
+            .map_err(|_| "配置文件格式或内容无效，原配置仍在使用")?;
+        let effective = crate::model::ModelRuntime::prepare_config(updated.clone())
+            .map_err(|_| "配置无法应用，原配置仍在使用")?;
+        *current = updated;
+        self.apply_model_config(&effective)
+            .map_err(|error| format!("配置已读取，但{error}"))?;
+        Ok(GatewaySettings::from_global(&current))
+    }
+
+    fn apply_model_config(&self, config: &GlobalConfig) -> Result<()> {
+        // Use the same validated candidate for every child, rather than rereading a changing file.
+        let _lifecycle = self.lifecycle.lock().map_err(|_| "工作区暂不可用")?;
+        let ids = self
+            .processes
+            .lock()
+            .map_err(|_| "工作区暂不可用")?
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>();
+        let body = serde_json::to_vec(config)?;
+        let mut failed = Vec::new();
+        for id in ids {
+            let result = (|| -> Result<()> {
+                let route = self.process_route(&id)?;
+                let head = me_transport::RequestHead {
+                    method: "POST".into(),
+                    url: "/api/settings/apply".into(),
+                    headers: vec![
+                        ("Authorization".into(), bearer_header_value(&route.token)),
+                        ("Content-Type".into(), "application/json".into()),
+                    ],
+                    body_length: body.len(),
+                };
+                let response = route.transport.request(&self.proxy_client, &head, &body)?;
+                if response.head.status != 200 {
+                    return Err("configuration application failed".into());
+                }
+                Ok(())
+            })();
+            if result.is_err() {
+                failed.push(id);
+            }
+        }
+        if !failed.is_empty() {
+            return Err(format!("有 {} 个工作区未能应用。请点击重新加载重试", failed.len()).into());
+        }
+        Ok(())
     }
 
     pub fn shutdown(&self) {

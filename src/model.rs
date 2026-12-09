@@ -5,7 +5,7 @@ use serde_json::{Map, Value, json};
 
 use crate::{
     Result, codex_oauth,
-    config::{ModelConfig, ProviderType, UNSET_EFFORT},
+    config::{GlobalConfig, ModelConfig, ProviderType, UNSET_EFFORT},
 };
 
 #[derive(Clone, Debug, Default)]
@@ -39,6 +39,7 @@ pub struct ModelApi {
 
 pub struct ModelRuntime {
     models: Vec<ModelConfig>,
+    default_model: String,
     active: ModelApi,
 }
 
@@ -337,16 +338,49 @@ impl ModelRuntime {
             .cloned()
             .ok_or_else(|| format!("model {initial_model} does not exist"))?;
         Ok(Self {
+            default_model: initial_model.to_owned(),
             models,
             active: ModelApi::new(model)?,
         })
     }
 
+    pub(crate) fn prepare_config(config: GlobalConfig) -> Result<GlobalConfig> {
+        let mut config = GlobalConfig::parse(&toml::to_string(&config)?)?;
+        codex_oauth::add_models_if_logged_in(&mut config)?;
+        Self::validate_config(&config)?;
+        Ok(config)
+    }
+
+    pub(crate) fn validate_config(config: &GlobalConfig) -> Result<()> {
+        config.validate()?;
+        for model in &config.models {
+            ModelApi::new(model.clone())?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn reload(&mut self, config: &GlobalConfig) -> Result<()> {
+        let selected = config
+            .model(self.active.model_name())
+            .or_else(|| config.model(&config.default_model))
+            .ok_or("default model does not exist")?;
+        let active = ModelApi::new(selected.clone())?;
+        self.models = config.models.clone();
+        self.default_model = config.default_model.clone();
+        self.active = active;
+        Ok(())
+    }
+
     pub fn single(active: ModelApi) -> Self {
         Self {
             models: vec![active.model.clone()],
+            default_model: active.model.name.clone(),
             active,
         }
+    }
+
+    pub(crate) fn default_model(&self) -> &str {
+        &self.default_model
     }
 
     pub fn activate(&mut self, name: &str) -> Result<()> {

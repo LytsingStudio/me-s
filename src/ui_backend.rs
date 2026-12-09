@@ -6,7 +6,7 @@ use std::{
 
 use crate::{
     Result,
-    config::UNSET_EFFORT,
+    config::{GlobalConfig, UNSET_EFFORT},
     event::{AgentKind, EdbMutation, Event, EventId, SystemStaticPromptMode},
     terminal::{TerminalFrame, TerminalSessionPreview},
     ui_projection::{
@@ -133,6 +133,10 @@ impl UiSnapshot {
 
 pub trait UiBackend: Send + Sync {
     fn snapshot(&self) -> Result<UiSnapshot>;
+
+    fn apply_global_config(&self, _config: GlobalConfig) -> Result<()> {
+        Err("runtime configuration reload is not supported".into())
+    }
 
     fn agent_ids(&self) -> Result<Vec<AgentId>>;
 
@@ -310,7 +314,6 @@ pub struct WorkspaceUiBackend {
     workspace: Arc<Mutex<Workspace>>,
     handle: WorkspaceHandle,
     environment: Arc<UiEnvironment>,
-    models: Arc<[UiModelOption]>,
     orchestrators: Arc<[String]>,
     default_orchestrator: String,
     projections: Arc<Mutex<UiProjectionCache>>,
@@ -328,9 +331,40 @@ pub fn workspace_ui_ports(workspace: Workspace) -> (WorkspaceUiBackend, Workspac
         os: std::env::consts::OS.to_owned(),
         arch: std::env::consts::ARCH.to_owned(),
     });
-    let models =
-        workspace
-            .model_configs()
+    let orchestrators = crate::orchestrator::AVAILABLE_ORCHESTRATORS
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect::<Vec<_>>()
+        .into();
+    let default_orchestrator = workspace.default_orchestrator().to_owned();
+    (
+        WorkspaceUiBackend {
+            workspace: Arc::new(Mutex::new(workspace)),
+            handle: handle.clone(),
+            environment,
+            orchestrators,
+            default_orchestrator,
+            projections: Arc::new(Mutex::new(UiProjectionCache::default())),
+        },
+        WorkspaceUiCommandGateway { handle },
+    )
+}
+
+impl UiBackend for WorkspaceUiBackend {
+    fn apply_global_config(&self, config: GlobalConfig) -> Result<()> {
+        self.handle.apply_global_config(config)
+    }
+
+    fn snapshot(&self) -> Result<UiSnapshot> {
+        let mut workspace = self
+            .workspace
+            .lock()
+            .map_err(|_| "UI Workspace snapshot lock is poisoned")?;
+        workspace.poll()?;
+        let models = self
+            .handle
+            .model_configs()?
+            .models
             .iter()
             .filter(|model| !crate::codex_oauth::is_hidden_legacy_model(model))
             .map(|model| {
@@ -352,33 +386,6 @@ pub fn workspace_ui_ports(workspace: Workspace) -> (WorkspaceUiBackend, Workspac
             })
             .collect::<Vec<_>>()
             .into();
-    let orchestrators = crate::orchestrator::AVAILABLE_ORCHESTRATORS
-        .iter()
-        .map(|name| (*name).to_owned())
-        .collect::<Vec<_>>()
-        .into();
-    let default_orchestrator = workspace.default_orchestrator().to_owned();
-    (
-        WorkspaceUiBackend {
-            workspace: Arc::new(Mutex::new(workspace)),
-            handle: handle.clone(),
-            environment,
-            models,
-            orchestrators,
-            default_orchestrator,
-            projections: Arc::new(Mutex::new(UiProjectionCache::default())),
-        },
-        WorkspaceUiCommandGateway { handle },
-    )
-}
-
-impl UiBackend for WorkspaceUiBackend {
-    fn snapshot(&self) -> Result<UiSnapshot> {
-        let mut workspace = self
-            .workspace
-            .lock()
-            .map_err(|_| "UI Workspace snapshot lock is poisoned")?;
-        workspace.poll()?;
         let agents = workspace
             .visible_agent_ids()
             .into_iter()
@@ -411,7 +418,7 @@ impl UiBackend for WorkspaceUiBackend {
             revision: workspace.revision(),
             environment: Arc::clone(&self.environment),
             agents,
-            models: Arc::clone(&self.models),
+            models,
             orchestrators: Arc::clone(&self.orchestrators),
             default_orchestrator: self.default_orchestrator.clone(),
         })
@@ -1029,6 +1036,60 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(names, ["gpt-5.6-sol"]);
 
+        drop(commands);
+        drop(backend);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn live_model_catalog_updates_existing_and_new_agents_without_accepting_invalid_config() {
+        let directory = workspace();
+        let mut workspace = Workspace::open(&directory, config(), vec![model()]).unwrap();
+        let existing = workspace.create_agent().unwrap();
+        let (backend, commands) = workspace_ui_ports(workspace);
+        let mut next = model();
+        next.name = "next".into();
+        let updated = GlobalConfig {
+            version: 1,
+            default_model: "next".into(),
+            models: vec![next.clone()],
+        };
+        backend.apply_global_config(updated.clone()).unwrap();
+        assert_eq!(backend.snapshot().unwrap().models[0].name, "next");
+        let UiCommandReceipt::AgentCreated(created) = commands
+            .submit(UiCommand::AddAgent {
+                orchestrator: "chatbot".into(),
+            })
+            .unwrap()
+        else {
+            panic!("missing new agent");
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let snapshot = backend.snapshot().unwrap();
+            let ready = [&existing, &created.id].into_iter().all(|id| {
+                snapshot
+                    .agent(id)
+                    .unwrap()
+                    .events
+                    .iter()
+                    .rev()
+                    .find_map(|event| match event {
+                        Event::ModelChanged(changed) => Some(changed.model.as_str()),
+                        _ => None,
+                    })
+                    == Some("next")
+            });
+            if ready {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(2));
+        }
+        let mut invalid = updated;
+        invalid.models[0].provider = ProviderType::Anthropic;
+        assert!(backend.apply_global_config(invalid).is_err());
+        assert_eq!(backend.snapshot().unwrap().models[0].name, "next");
         drop(commands);
         drop(backend);
         fs::remove_dir_all(directory).unwrap();

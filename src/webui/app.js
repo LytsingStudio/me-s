@@ -4813,6 +4813,46 @@ async function bindCodexUsageSettings(container) {
   await update();
 }
 
+function reloadSettingsButtonHtml() {
+  return '<button id="settings-reload" class="ghost-button settings-section-action" type="button">重新加载</button>';
+}
+
+function bindSettingsReload(container) {
+  const button = container.querySelector("#settings-reload");
+  button?.addEventListener("click", async () => {
+    const modal = state.modal;
+    if (!modal || modal.busy) return;
+    modal.busy = true;
+    button.disabled = true;
+    button.textContent = "正在重新加载…";
+    elements.modalConfirm.disabled = true;
+    elements.modalCancel.disabled = true;
+    elements.modalClose.disabled = true;
+    try {
+      const settings = await api("/api/settings/reload", { method: "POST", body: "{}" });
+      if (state.modal !== modal) return;
+      if (modal.settings) {
+        modal.settings = settings;
+        renderSettingsModal();
+      }
+      requestHttpSyncNow();
+      scheduleBackgroundWorkspaceSync(0);
+      toast("配置已重新加载");
+    } catch (error) {
+      if (state.modal === modal) toast(error.message, true);
+    } finally {
+      if (state.modal === modal) {
+        modal.busy = false;
+        button.disabled = false;
+        button.textContent = "重新加载";
+        elements.modalConfirm.disabled = false;
+        elements.modalCancel.disabled = false;
+        elements.modalClose.disabled = false;
+      }
+    }
+  });
+}
+
 function openLocalSettings() {
   openModal({
     kind: "settings",
@@ -4821,8 +4861,8 @@ function openLocalSettings() {
     choices: [],
     selected: null,
     confirmLabel: null,
-    html: `<div class="settings-editor">${localPreferenceSettingsHtml()}</div>`,
-    onOpen: bindLocalPreferenceSettings,
+    html: `<div class="settings-editor">${localPreferenceSettingsHtml()}${state.authenticated ? `<section class="settings-section"><header class="settings-section-header"><div class="settings-section-heading"><h3>模型</h3><p>从文件重新加载配置。</p></div>${reloadSettingsButtonHtml()}</header></section>` : ""}</div>`,
+    onOpen: (container) => { bindLocalPreferenceSettings(container); bindSettingsReload(container); },
   });
 }
 
@@ -4834,6 +4874,7 @@ function renderSettingsModal() {
     <section class="settings-section settings-model-section">
       <header class="settings-section-header">
         <div class="settings-section-heading"><h3>模型</h3><p>管理默认模型与模型预设。</p></div>
+        ${reloadSettingsButtonHtml()}
       </header>
       <div class="settings-section-content">
         <label class="settings-default-model">
@@ -4845,7 +4886,7 @@ function renderSettingsModal() {
           <button id="settings-add-model" type="button" class="ghost-button settings-section-action"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg><span>新增模型</span></button>
         </div>
         <div class="settings-models">${settings.models.map(modelSettingsHtml).join("")}</div>
-        <p class="settings-help">保存后不会更改正在运行的工作区。请重启 ME Gateway 以使用新设置。</p>
+        <p class="settings-help">保存后立即应用。正在进行的请求不受影响。</p>
       </div>
     </section>
   </div>`;
@@ -4860,6 +4901,7 @@ function renderSettingsModal() {
     renderSettingsModal();
   }));
   bindLocalPreferenceSettings(elements.modalContent);
+  bindSettingsReload(elements.modalContent);
 }
 
 function parseSettingsJson(value, label) {
@@ -4924,7 +4966,9 @@ async function openGatewaySettings() {
           method: "POST", headers: { "Content-Type": "application/json" },
           body: JSON.stringify(collectSettings()),
         });
-        toast("设置已保存；重启 ME Gateway 后生效");
+        requestHttpSyncNow();
+        scheduleBackgroundWorkspaceSync(0);
+        toast("设置已保存并应用");
       },
     });
   } catch (error) { toast(error.message, true); }
