@@ -1006,7 +1006,10 @@ fn operational_route(
             let id = parse_agent_path(path, "/api/deletion-blocker/")?;
             Ok(json_response(
                 StatusCode(200),
-                &json!({"ok": true, "blocker": backend.deletion_blocker(&id)?}),
+                &json!({
+                    "ok": true, "blocker": backend.deletion_blocker(&id, true)?,
+                    "running_terminals": session_terminals.is_running(&id)? || !backend.terminal_sessions(&id)?.is_empty(),
+                }),
             ))
         }
         (&Method::Get, path) if path.starts_with("/api/terminal/") => {
@@ -1051,7 +1054,9 @@ fn operational_route(
         {
             remote_control_response(request, remote_control, path)
         }
-        (&Method::Post, "/api/command") => command_response(request, commands),
+        (&Method::Post, "/api/command") => {
+            command_response(request, backend, commands, session_terminals)
+        }
         _ => Ok(json_response(
             StatusCode(404),
             &json!({"ok": false, "error": "not found"}),
@@ -2310,12 +2315,16 @@ enum WebCommand {
     },
     DeleteAgent {
         agent_id: String,
+        #[serde(default)]
+        terminate_terminals: bool,
     },
 }
 
 fn command_response(
     request: &mut Request,
+    backend: &dyn UiBackend,
     commands: &dyn UiCommandGateway,
+    session_terminals: &SessionTerminalRegistry,
 ) -> Result<HttpResponse> {
     let content_type = request
         .headers()
@@ -2356,6 +2365,19 @@ fn command_response(
         }
     };
     let command = into_ui_command(command)?;
+    if let UiCommand::DeleteAgent {
+        agent_id,
+        terminate_terminals,
+    } = &command
+    {
+        if let Some(reason) = backend.deletion_blocker(agent_id, *terminate_terminals)? {
+            return Ok(json_response(
+                StatusCode(409),
+                &json!({"ok":false,"error":format!("无法删除会话：{reason}")}),
+            ));
+        }
+        session_terminals.terminate_for_deletion(agent_id, *terminate_terminals)?;
+    }
     let receipt = receipt_json(commands.submit(command)?);
     Ok(json_response(
         StatusCode(200),
@@ -2462,8 +2484,12 @@ fn into_ui_command(command: WebCommand) -> Result<UiCommand> {
             agent_id: AgentId::new(agent_id)?,
         },
         WebCommand::AddAgent { orchestrator } => UiCommand::AddAgent { orchestrator },
-        WebCommand::DeleteAgent { agent_id } => UiCommand::DeleteAgent {
+        WebCommand::DeleteAgent {
+            agent_id,
+            terminate_terminals,
+        } => UiCommand::DeleteAgent {
             agent_id: AgentId::new(agent_id)?,
+            terminate_terminals,
         },
     })
 }
@@ -2945,7 +2971,11 @@ mod tests {
             Ok(None)
         }
 
-        fn deletion_blocker(&self, _agent_id: &AgentId) -> Result<Option<String>> {
+        fn deletion_blocker(
+            &self,
+            _agent_id: &AgentId,
+            _terminate_terminals: bool,
+        ) -> Result<Option<String>> {
             Ok(None)
         }
     }
@@ -4587,7 +4617,12 @@ mod tests {
         assert!(APP_JS.contains("event.stopPropagation();"));
         assert!(APP_JS.contains("requestAnimationFrame(() => void openDeleteAgent(agent.id));"));
         assert!(APP_JS.contains("async function openDeleteAgent(agentId = state.selectedAgent)"));
-        assert!(APP_JS.contains("openConfirm(\"删除会话？\""));
+        assert!(APP_JS.contains("openConfirm(`删除会话“${label}”？`"));
+        assert!(
+            APP_JS
+                .contains("此会话中仍有终端正在运行。删除会话将终止相关进程并销毁终端，是否继续？")
+        );
+        assert!(APP_JS.contains("terminate_terminals: terminateTerminals"));
         assert!(APP_JS.contains("agent_id: agentId"));
         assert!(STYLE_CSS.contains(".agent-delete {"));
     }
@@ -4975,11 +5010,36 @@ mod tests {
         };
         assert_eq!(read().status(), reqwest::StatusCode::OK);
 
-        lifecycle
-            .submit(UiCommand::DeleteAgent {
-                agent_id: created_id.clone(),
-            })
+        let preflight: serde_json::Value = client
+            .get(format!("{address}/api/deletion-blocker/{created_id}"))
+            .send()
+            .unwrap()
+            .json()
             .unwrap();
+        assert!(preflight["blocker"].is_null());
+        assert_eq!(preflight["running_terminals"], true);
+        let denied: serde_json::Value = client
+            .post(format!("{address}/api/command"))
+            .json(&json!({"command":"delete_agent","agent_id":created_id.as_str()}))
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
+        assert_eq!(denied["ok"], false);
+        assert!(created.edb_path.exists());
+        let live: serde_json::Value = read().json().unwrap();
+        assert_eq!(live["state"], "running");
+        let deleted: serde_json::Value = client
+            .post(format!("{address}/api/command"))
+            .json(
+                &json!({"command":"delete_agent","agent_id":created_id.as_str(),"terminate_terminals":true}),
+            )
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
+        assert_eq!(deleted["ok"], true, "{deleted}");
+        assert!(!created.edb_path.exists());
         thread::sleep(Duration::from_millis(350));
         assert_eq!(read().status(), reqwest::StatusCode::NOT_FOUND);
 

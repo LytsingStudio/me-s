@@ -623,6 +623,18 @@ impl ToolboxObserver {
         }
     }
 
+    pub(crate) fn terminate_terminal_sessions(&self) -> Result<()> {
+        let Some(terminal) = &self.terminal else {
+            return Ok(());
+        };
+        for session in self.active_terminal_sessions()? {
+            terminal
+                .internal_execute("Kill", json!({"session_id": session.session_id}))
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+
     pub fn active_count(&self) -> Result<usize> {
         Ok(self.active_terminal_sessions()?.len())
     }

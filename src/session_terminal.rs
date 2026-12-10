@@ -161,6 +161,53 @@ impl SessionTerminalRegistry {
         Ok(())
     }
 
+    pub fn is_running(&self, agent_id: &AgentId) -> Result<bool> {
+        let mut terminals = self
+            .terminals
+            .lock()
+            .map_err(|_| "SessionTerminal registry lock is poisoned")?;
+        if let Some(SessionTerminalSlot::Live(terminal)) = terminals.get_mut(agent_id) {
+            terminal.refresh_status()?;
+            return Ok(terminal.status.state == "running");
+        }
+        Ok(false)
+    }
+
+    pub fn terminate_for_deletion(&self, agent_id: &AgentId, confirmed: bool) -> Result<()> {
+        let mut terminals = self
+            .terminals
+            .lock()
+            .map_err(|_| "SessionTerminal registry lock is poisoned")?;
+        if let Some(SessionTerminalSlot::Live(terminal)) = terminals.get_mut(agent_id) {
+            terminal.refresh_status()?;
+            if terminal.status.state == "running" {
+                if !confirmed {
+                    return Err("此会话中仍有终端正在运行，请确认终止终端后重试".into());
+                }
+                terminal.child.kill()?;
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                let status = loop {
+                    if let Some(status) = terminal.child.try_wait()? {
+                        break status;
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        return Err("终端未能关闭，会话未删除，请重试".into());
+                    }
+                    thread::sleep(std::time::Duration::from_millis(10));
+                };
+                close_session_terminal_writer(&terminal.writer);
+                terminal.reader_discard.store(true, Ordering::Release);
+                terminal.status = SessionTerminalStatus {
+                    state: "exited".into(),
+                    exit_code: i32::try_from(status.exit_code()).ok(),
+                    error: None,
+                };
+            }
+        }
+        // Keep the stopped slot until reconciliation removes the deleted Agent identity.
+        Ok(())
+    }
+
     pub fn read(
         &self,
         agent_id: &AgentId,
@@ -1133,6 +1180,68 @@ mod tests {
         assert_eq!(final_read.state, "exited");
         assert_eq!((final_read.cols, final_read.rows), (91, 27));
 
+        drop(registry);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn terminal_deletion_requires_confirmation_and_does_not_restart_a_stopped_slot() {
+        let directory = std::env::temp_dir().join(format!(
+            "me-session-delete-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let registry = SessionTerminalRegistry {
+            workspace: std::fs::canonicalize(&directory).unwrap(),
+            shell: Ok(ShellSpec {
+                program: "/bin/sh".into(),
+                display: "/bin/sh".into(),
+            }),
+            terminals: Mutex::new(BTreeMap::new()),
+        };
+        let id = agent("to-delete");
+        let other = agent("keep");
+        registry.reconcile(vec![id.clone(), other.clone()]).unwrap();
+        assert!(registry.is_running(&id).unwrap());
+        assert!(registry.terminate_for_deletion(&id, false).is_err());
+        assert!(registry.is_running(&id).unwrap());
+        let child_path = directory.join("child.pid");
+        registry
+            .input(&id, b"sleep 300 & echo $! > child.pid; wait\n")
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !child_path.exists() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let child: i32 = std::fs::read_to_string(child_path)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        registry.terminate_for_deletion(&id, true).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while unsafe { libc::kill(child, 0) } == 0 {
+            if std::time::Instant::now() >= deadline {
+                unsafe {
+                    libc::kill(child, libc::SIGKILL);
+                }
+                panic!("terminal child survived deletion");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!registry.is_running(&id).unwrap());
+        assert!(registry.is_running(&other).unwrap());
+        registry.reconcile(vec![id.clone(), other.clone()]).unwrap();
+        assert!(!registry.is_running(&id).unwrap());
+        assert!(!registry.input(&id, b"echo forbidden\n").unwrap().accepted);
+        registry.reconcile(vec![other]).unwrap();
+        assert!(registry.read(&id, None).unwrap().is_none());
         drop(registry);
         std::fs::remove_dir_all(directory).unwrap();
     }

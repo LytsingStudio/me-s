@@ -1288,7 +1288,7 @@ impl NativeAgentToolbox {
             });
         }
         workspace
-            .delete_agent(&session.agent_id, true)
+            .delete_agent(&session.agent_id, true, false)
             .map_err(execution_error)?;
         Ok(json!({"session_id": input.session_id, "state": "killed"}))
     }

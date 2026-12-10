@@ -293,7 +293,7 @@ impl Workspace {
     }
 
     pub fn delete_agent(&mut self, id: &AgentId) -> Result<()> {
-        self.handle.delete_agent(id, false)?;
+        self.handle.delete_agent(id, false, false)?;
         self.refresh_snapshots()?;
         Ok(())
     }
@@ -304,7 +304,7 @@ impl Workspace {
             return Ok(Some(format!("仍有 {} 个子 Agent", children.len())));
         }
         self.handle
-            .with_runtime(id, |runtime| runtime.deletion_blocker())
+            .with_runtime(id, |runtime| runtime.deletion_blocker(false))
     }
 
     pub fn edb_path(&self, id: &AgentId) -> PathBuf {
@@ -684,12 +684,16 @@ impl WorkspaceHandle {
             .join(id.as_str())
     }
 
-    pub(crate) fn deletion_blocker(&self, id: &AgentId) -> Result<Option<String>> {
+    pub(crate) fn deletion_blocker(
+        &self,
+        id: &AgentId,
+        terminate_terminals: bool,
+    ) -> Result<Option<String>> {
         let children = self.unmanaged_child_agent_ids(id)?;
         if !children.is_empty() {
             return Ok(Some(format!("仍有 {} 个子 Agent", children.len())));
         }
-        self.with_runtime(id, |runtime| runtime.deletion_blocker())
+        self.with_runtime(id, |runtime| runtime.deletion_blocker(terminate_terminals))
     }
 
     pub(crate) fn active_terminal_sessions(
@@ -995,13 +999,13 @@ impl WorkspaceHandle {
             Some(effort),
         )?;
         if let Err(error) = self.submit_parent_agent_prompt(&id, prompt) {
-            let _ = self.delete_agent(&id, true);
+            let _ = self.delete_agent(&id, true, false);
             return Err(error);
         }
         Ok(id)
     }
 
-    pub fn delete_agent(&self, id: &AgentId, force: bool) -> Result<()> {
+    pub fn delete_agent(&self, id: &AgentId, force: bool, terminate_terminals: bool) -> Result<()> {
         let children = self.child_agent_ids(id)?;
         let orchestrator = self.orchestrator_name(id)?;
         if !force && orchestrator == "worker-agent" {
@@ -1021,7 +1025,7 @@ impl WorkspaceHandle {
         }
         if force || managed_children {
             for child in children {
-                self.delete_agent(&child, true)?;
+                self.delete_agent(&child, true, terminate_terminals)?;
             }
         }
         let runtime = self.runtime(id)?;
@@ -1029,7 +1033,7 @@ impl WorkspaceHandle {
             let runtime = runtime
                 .lock()
                 .map_err(|_| format!("Agent {id} runtime lock is poisoned"))?;
-            runtime.request_edb_deletion(force)?
+            runtime.request_edb_deletion(force, terminate_terminals)?
         };
         let deletion_result = match deletion.recv() {
             Ok(result) => result,
@@ -1786,7 +1790,7 @@ mod tests {
                     .iter()
                     .any(|event| matches!(event, Event::UserPrompt(_)))
             );
-            assert!(workspace.handle.delete_agent(&worker, false).is_err());
+            assert!(workspace.handle.delete_agent(&worker, false, true).is_err());
             worker
         };
 

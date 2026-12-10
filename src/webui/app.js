@@ -4211,8 +4211,12 @@ async function openDeleteAgent(agentId = state.selectedAgent) {
     const label = agent.title || agent.id;
     const payload = await api(`/api/deletion-blocker/${encodeURIComponent(agentId)}`);
     if (payload.blocker) return openConfirm("无法删除会话", `“${label}”当前不可删除：${payload.blocker}`, "返回", async () => {});
-    openConfirm("删除会话？", `将永久删除“${label}”及其全部记录。此操作不可恢复。`, "永久删除", async () => {
-      await sendCommand({ command: "delete_agent", agent_id: agentId });
+    const terminateTerminals = payload.running_terminals === true;
+    const description = terminateTerminals
+      ? "此会话中仍有终端正在运行。删除会话将终止相关进程并销毁终端，是否继续？"
+      : `将永久删除“${label}”及其全部记录。此操作不可恢复。`;
+    openConfirm(`删除会话“${label}”？`, description, terminateTerminals ? "终止终端并删除" : "永久删除", async () => {
+      await sendCommand({ command: "delete_agent", agent_id: agentId, terminate_terminals: terminateTerminals });
     }, true);
   } catch (error) { toast(error.message, true); }
 }

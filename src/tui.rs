@@ -2180,7 +2180,7 @@ pub fn run(
                                                 })?
                                                 .edb_path,
                                         );
-                                        let blocker = backend.deletion_blocker(&id)?;
+                                        let blocker = backend.deletion_blocker(&id, false)?;
                                         ui.overlay = Some(OverlayState::AgentDelete {
                                             id,
                                             path,
@@ -2385,7 +2385,10 @@ pub fn run(
                                 .get(index + 1)
                                 .or_else(|| index.checked_sub(1).and_then(|index| ids.get(index)))
                                 .cloned();
-                            commands.submit(UiCommand::DeleteAgent { agent_id: id })?;
+                            commands.submit(UiCommand::DeleteAgent {
+                                agent_id: id,
+                                terminate_terminals: false,
+                            })?;
                             snapshot = backend.snapshot()?;
                             observed_workspace_revision = snapshot.revision;
                             observed_agent_ids = snapshot.agent_ids();

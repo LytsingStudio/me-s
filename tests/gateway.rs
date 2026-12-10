@@ -1155,3 +1155,58 @@ fn direct_webui_reload_requires_authentication_and_preserves_valid_configuration
     assert_eq!(fs::read_to_string(&path).unwrap(), invalid);
     stop_gateway(&mut child);
 }
+
+#[test]
+fn gateway_deletion_confirms_running_terminals_and_preserves_other_sessions() {
+    let (_temporary, root, config_home) = prepare(true);
+    let (mut gateway, address) = spawn_gateway(&root, &config_home);
+    let cookie = login(&address);
+    for (orchestrator, running) in [("main-agent", true), ("chatbot", false)] {
+        let created = post_json(
+            &address,
+            "/api/workspaces/chat/command",
+            &cookie,
+            serde_json::json!({"command":"add_agent","orchestrator":orchestrator}),
+        );
+        let id = created["receipt"]["agent_id"].as_str().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let preflight: serde_json::Value = client()
+                .get(format!(
+                    "{address}/api/workspaces/chat/deletion-blocker/{id}"
+                ))
+                .header(reqwest::header::COOKIE, &cookie)
+                .send()
+                .unwrap()
+                .json()
+                .unwrap();
+            assert!(preflight["blocker"].is_null(), "{preflight}");
+            if preflight["running_terminals"] == running {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(50));
+        }
+        let edb = root.join(".me/edb").join(format!("{id}.edb"));
+        if running {
+            let denied = post_json(
+                &address,
+                "/api/workspaces/chat/command",
+                &cookie,
+                serde_json::json!({"command":"delete_agent","agent_id":id}),
+            );
+            assert_eq!(denied["ok"], false);
+            assert!(edb.exists());
+        }
+        let deleted = post_json(
+            &address,
+            "/api/workspaces/chat/command",
+            &cookie,
+            serde_json::json!({"command":"delete_agent","agent_id":id,"terminate_terminals":running}),
+        );
+        assert_eq!(deleted["ok"], true, "{deleted}");
+        assert!(!edb.exists());
+        assert!(root.join(".me/edb/main.edb").exists());
+    }
+    stop_gateway(&mut gateway);
+}

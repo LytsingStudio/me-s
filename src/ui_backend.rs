@@ -226,7 +226,11 @@ pub trait UiBackend: Send + Sync {
 
     fn terminal_backend(&self, agent_id: &AgentId) -> Result<Option<String>>;
 
-    fn deletion_blocker(&self, agent_id: &AgentId) -> Result<Option<String>>;
+    fn deletion_blocker(
+        &self,
+        agent_id: &AgentId,
+        terminate_terminals: bool,
+    ) -> Result<Option<String>>;
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -287,6 +291,7 @@ pub enum UiCommand {
     },
     DeleteAgent {
         agent_id: AgentId,
+        terminate_terminals: bool,
     },
 }
 
@@ -512,8 +517,12 @@ impl UiBackend for WorkspaceUiBackend {
         self.handle.terminal_backend(agent_id)
     }
 
-    fn deletion_blocker(&self, agent_id: &AgentId) -> Result<Option<String>> {
-        self.handle.deletion_blocker(agent_id)
+    fn deletion_blocker(
+        &self,
+        agent_id: &AgentId,
+        terminate_terminals: bool,
+    ) -> Result<Option<String>> {
+        self.handle.deletion_blocker(agent_id, terminate_terminals)
     }
 }
 
@@ -611,8 +620,12 @@ impl UiCommandGateway for WorkspaceUiCommandGateway {
                     id,
                 }))
             }
-            UiCommand::DeleteAgent { agent_id } => {
-                self.handle.delete_agent(&agent_id, false)?;
+            UiCommand::DeleteAgent {
+                agent_id,
+                terminate_terminals,
+            } => {
+                self.handle
+                    .delete_agent(&agent_id, false, terminate_terminals)?;
                 Ok(UiCommandReceipt::Accepted)
             }
         }
@@ -865,7 +878,10 @@ mod tests {
         assert_eq!(cleared_agent.input_draft, "");
         assert_eq!(cleared_agent.input_draft_revision, cleared_revision);
 
-        commands.handle.delete_agent(&draft.id, true).unwrap();
+        commands
+            .handle
+            .delete_agent(&draft.id, true, false)
+            .unwrap();
         assert!(!reader_a.snapshot().unwrap().contains(&draft.id));
         assert!(!reader_b.snapshot().unwrap().contains(&draft.id));
         assert!(changed_a.contains(&draft.id));
@@ -1002,8 +1018,8 @@ mod tests {
             .unwrap_err();
         assert!(error.to_string().contains("does not support"));
 
-        commands.handle.delete_agent(&chatbot, true).unwrap();
-        commands.handle.delete_agent(&main, true).unwrap();
+        commands.handle.delete_agent(&chatbot, true, false).unwrap();
+        commands.handle.delete_agent(&main, true, false).unwrap();
         drop(reader_b);
         drop(reader_a);
         drop(commands);

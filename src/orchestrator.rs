@@ -1092,7 +1092,7 @@ impl AgentRuntime {
         self.advancing.load(Ordering::Acquire)
     }
 
-    pub fn deletion_blocker(&self) -> Result<Option<String>> {
+    pub fn deletion_blocker(&self, terminate_terminals: bool) -> Result<Option<String>> {
         if self.deleting.load(Ordering::Acquire) {
             return Ok(Some("Agent 正在删除".into()));
         }
@@ -1102,9 +1102,8 @@ impl AgentRuntime {
         if !self.input_queue.is_empty()? {
             return Ok(Some("仍有待处理输入".into()));
         }
-        let terminals = self.active_terminal_count()?;
-        if terminals > 0 {
-            return Ok(Some(format!("仍有 {terminals} 个活跃 Terminal 会话")));
+        if !terminate_terminals && self.active_terminal_count()? > 0 {
+            return Ok(Some("此会话中仍有终端正在运行".into()));
         }
         Ok(None)
     }
@@ -1112,12 +1111,20 @@ impl AgentRuntime {
     pub(crate) fn request_edb_deletion(
         &self,
         force: bool,
+        terminate_terminals: bool,
     ) -> Result<Receiver<std::result::Result<(), String>>> {
-        if !force && let Some(reason) = self.deletion_blocker()? {
+        if !force && let Some(reason) = self.deletion_blocker(terminate_terminals)? {
             return Err(format!("Agent {} cannot be deleted: {reason}", self.id).into());
         }
         if self.deleting.swap(true, Ordering::AcqRel) {
             return Err(format!("Agent {} is already being deleted", self.id).into());
+        }
+        if terminate_terminals
+            && let Some(observer) = &self.toolbox_observer
+            && let Err(error) = observer.terminate_terminal_sessions()
+        {
+            self.deleting.store(false, Ordering::Release);
+            return Err(error);
         }
         let (reply_sender, reply_receiver) = mpsc::channel();
         if self
@@ -8124,7 +8131,7 @@ mod tests {
             thread::sleep(Duration::from_millis(1));
         }
         assert_eq!(
-            runtime.deletion_blocker().unwrap().as_deref(),
+            runtime.deletion_blocker(true).unwrap().as_deref(),
             Some("Agent loop 正在运行")
         );
 
@@ -8168,7 +8175,7 @@ mod tests {
             assert!(Instant::now() < deadline, "runtime did not become idle");
             thread::sleep(Duration::from_millis(1));
         }
-        assert_eq!(runtime.deletion_blocker().unwrap(), None);
+        assert_eq!(runtime.deletion_blocker(false).unwrap(), None);
     }
 
     #[test]
@@ -8227,7 +8234,7 @@ mod tests {
             let receiver = deletion_runtime
                 .lock()
                 .unwrap()
-                .request_edb_deletion(true)
+                .request_edb_deletion(true, false)
                 .unwrap();
             deletion_flag.store(true, Ordering::Release);
             let result = receiver.recv().unwrap();
@@ -16411,5 +16418,78 @@ for line in sys.stdin:
                 );
             }
         }
+    }
+
+    #[test]
+    fn terminal_deletion_requires_confirmation_and_preserves_other_blockers() {
+        let directory = std::env::temp_dir().join(format!(
+            "me-terminal-deletion-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let tools = directory.join(".me/tools");
+        std::fs::create_dir_all(&tools).unwrap();
+        std::fs::write(tools.join("Terminal.py"), r#"import json
+import os
+import sys
+live = True
+for line in sys.stdin:
+    request = json.loads(line)
+    command = request["cmd"]
+    if command == "getTools":
+        output = []
+    elif command == "getBrief":
+        output = "Deletion lifecycle fixture."
+    elif command == "execute" and request["tool"] == "__activeSessions":
+        output = [{"session_id":"pty-test","creation_order":1,"width":80,"height":24,"revision":1}] if live else []
+    elif command == "execute" and request["tool"] == "Kill":
+        if os.path.exists("deny-kill"):
+            print(json.dumps({"id":request["id"],"type":"error","error":{"code":"fixture","message":"kill failed","retryable":False}}), flush=True)
+            continue
+        live = False
+        output = {}
+    else:
+        output = {}
+    print(json.dumps({"id":request["id"],"type":"result","output":output}), flush=True)
+"#).unwrap();
+        let path = directory.join("session.edb");
+        let mut edb = EventDataBase::open(&path).unwrap();
+        let mut agent = MainAgent::new(None);
+        agent.configure_workspace(&directory).unwrap();
+        let mut models = ModelRuntime::from(unused_model_api());
+        agent.reconcile_startup(&mut edb, &mut models).unwrap();
+        let observer = agent.toolboxes.observer();
+        let runtime = AgentRuntime::new(edb, Box::new(agent), models);
+        assert_eq!(runtime.active_terminal_count().unwrap(), 1);
+        assert!(runtime.request_edb_deletion(false, false).is_err());
+        assert!(path.exists());
+        assert_eq!(runtime.active_terminal_count().unwrap(), 1);
+        runtime
+            .input_queue
+            .push(OrchestratorInput::UserPrompt("pending".into(), vec![]))
+            .unwrap();
+        assert!(runtime.request_edb_deletion(false, true).is_err());
+        assert!(path.exists());
+        assert_eq!(runtime.active_terminal_count().unwrap(), 1);
+        runtime.input_queue.clear().unwrap();
+        std::fs::write(directory.join("deny-kill"), "deny").unwrap();
+        assert!(runtime.request_edb_deletion(false, true).is_err());
+        assert!(path.exists());
+        assert_eq!(runtime.active_terminal_count().unwrap(), 1);
+        std::fs::remove_file(directory.join("deny-kill")).unwrap();
+        runtime
+            .request_edb_deletion(false, true)
+            .unwrap()
+            .recv()
+            .unwrap()
+            .unwrap();
+        assert!(!path.exists());
+        assert_eq!(observer.active_count().unwrap(), 0);
+        drop(runtime);
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }
