@@ -15,6 +15,8 @@ pub struct ManagedLaunchConfig {
     pub port: u16,
     pub token: String,
     pub instance_nonce: String,
+    #[serde(default)]
+    pub session_parent: Option<SessionParent>,
 }
 
 impl ManagedLaunchConfig {
@@ -31,7 +33,37 @@ impl ManagedLaunchConfig {
         }
         validate_hex_secret("managed token", &self.token, 64)?;
         validate_hex_secret("managed instance nonce", &self.instance_nonce, 32)?;
+        if let Some(parent) = &self.session_parent {
+            parent.validate()?;
+        }
         Ok(())
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionParent {
+    pub address: String,
+    pub token: String,
+    pub workspace_id: String,
+}
+
+impl SessionParent {
+    fn validate(&self) -> Result<()> {
+        let url = reqwest::Url::parse(&self.address)?;
+        if url.scheme() != "http"
+            || url.host_str() != Some("127.0.0.1")
+            || url.port().is_none()
+            || url.path() != "/"
+            || url.query().is_some()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.fragment().is_some()
+            || self.workspace_id.is_empty()
+        {
+            return Err("invalid private session parent route".into());
+        }
+        validate_hex_secret("session parent token", &self.token, 64)
     }
 }
 
@@ -91,6 +123,7 @@ mod tests {
             port: 41001,
             token: "ab".repeat(32),
             instance_nonce: "cd".repeat(16),
+            session_parent: None,
         }
     }
 

@@ -23,9 +23,12 @@
   --context-tool: #f0a76d;
   --context-reserve: #df8fb3;
   --user-bg: #22252d;
+  --agent-prompt-color: #c9b5f4;
   --shadow: 0 18px 60px rgb(0 0 0 / 35%);
   font-family: Inter, ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
 }
+
+:root[data-mode="light"] { --agent-prompt-color: #8060a6; }
 
 * { box-sizing: border-box; }
 html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
@@ -300,6 +303,8 @@ button { color: inherit; }
 .user-message-bubble { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: 8px; padding: 13px 12px 13px 16px; border-radius: 9px; background: var(--user-bg); color: var(--yellow); }
 .message-block.user > me-image-gallery { margin: 10px 0 0; }
 .user-message-content { min-width: 0; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
+.agent-prompt .user-message-content { color: var(--agent-prompt-color); }
+.agent-prompt-source { display: block; margin-bottom: 5px; font-size: 12px; font-weight: 600; }
 .user-message-actions { min-width: 25px; height: 23px; padding: 0 4px; border: 0; border-radius: 6px; background: transparent; color: var(--muted); cursor: pointer; font-weight: 800; line-height: 1; letter-spacing: 1px; }
 .user-message-actions:hover, .user-message-actions[aria-expanded="true"] { background: var(--hover-fill); color: var(--text); }
 .user-message-menu, .agent-menu { position: fixed; z-index: 70; display: grid; min-width: 112px; padding: 5px; border: 1px solid var(--border-bright); border-radius: 9px; background: var(--panel-3); box-shadow: var(--shadow); }
@@ -310,7 +315,7 @@ button { color: inherit; }
 .message-block.assistant, .message-block.notice, .message-block.session { display: grid; grid-template-columns: 15px minmax(0, 1fr); gap: 9px; }
 .message-block.notice, .message-block.session { align-items: baseline; }
 .message-block.assistant.after-tool { margin-top: 28px; padding-top: 27px; border-top: 1px solid var(--border-bright); }
-.message-block.turn-toolbar { display: flex; align-items: center; gap: 7px; width: fit-content; margin: -14px 0 20px 24px; color: var(--dim); font-size: 12px; line-height: 1.4; }
+.message-block.turn-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; width: fit-content; margin: -14px 0 20px 24px; color: var(--dim); font-size: 12px; line-height: 1.4; }
 .message-block.turn-toolbar span { color: var(--muted); font-weight: 600; font-variant-numeric: tabular-nums; }
 .turn-actions { display: inline-flex; align-items: center; gap: 3px; margin-left: 3px; }
 .turn-actions button { min-height: 25px; padding: 3px 7px; border: 0; border-radius: 6px; background: transparent; color: var(--dim); cursor: pointer; font: inherit; }
@@ -501,6 +506,8 @@ me-image-gallery figcaption { display: flex; justify-content: flex-end; gap: 8px
 
 .statusbar { contain: layout paint style; display: flex; align-items: center; justify-content: space-between; gap: 16px; min-height: 40px; padding: 3px 20px; overflow: hidden; border-top: 1px solid var(--border); color: var(--muted); font-size: 12px; font-weight: 700; white-space: nowrap; }
 .status-primary { display: flex; min-width: 0; align-items: center; gap: 6px; overflow: hidden; }
+.status-secondary { display: inline-flex; flex: 0 0 auto; align-items: center; gap: 2px; margin-left: auto; }
+.status-session-id { color: var(--muted); font-variant-numeric: tabular-nums; }
 .status-selector { min-height: 34px; padding: 0 9px; border: 0; border-radius: 8px; background: transparent; color: inherit; cursor: pointer; font-weight: 700; white-space: nowrap; }
 .status-selector:hover, .status-selector:focus-visible { outline: 0; background: var(--panel-3); color: var(--text); }
 .status-selector:disabled { opacity: .65; cursor: default; }
@@ -510,7 +517,7 @@ me-image-gallery figcaption { display: flex; justify-content: flex-end; gap: 8px
 #status-model { display: block; min-width: 0; flex: 0 1 auto; padding-right: 2px; overflow: hidden; text-overflow: ellipsis; }
 .status-effort { color: var(--muted); }
 .status-live-tokens { color: var(--cyan); font-variant-numeric: tabular-nums; }
-.status-context-selector { flex: 0 0 auto; margin-left: auto; color: var(--cyan); text-align: right; }
+.status-context-selector { flex: 0 0 auto; color: var(--cyan); text-align: right; }
 #status-context { display: block; }
 #api-spinner { display: inline-block; width: 12px; color: var(--cyan); }
 

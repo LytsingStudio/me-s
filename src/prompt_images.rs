@@ -663,7 +663,10 @@ mod tests {
         fs::write(&legacy_path, bytes).unwrap();
         let migrated = EventDataBase::open(&legacy_path).unwrap();
         assert_eq!(migrated.get(id).unwrap().getHash(), old_hash);
-        assert_eq!(fs::read(&legacy_path).unwrap()[4], 42);
+        assert_eq!(
+            fs::read(&legacy_path).unwrap()[4],
+            crate::edb_migration::CURRENT_FILE_VERSION as u8
+        );
         drop(migrated);
         fs::remove_dir_all(root).unwrap();
     }

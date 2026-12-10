@@ -231,6 +231,8 @@ pub enum UiPartProjection {
         key: String,
         revision: EventId,
         content: String,
+        #[serde(rename = "sourceSessionId", skip_serializing_if = "Option::is_none")]
+        source_session_id: Option<String>,
         #[serde(skip_serializing_if = "Vec::is_empty")]
         images: Vec<crate::event::PromptImage>,
         timestamp: u64,
@@ -272,6 +274,8 @@ pub enum UiPartProjection {
         duration_ms: u64,
         #[serde(rename = "tokenCount")]
         token_count: Option<u64>,
+        #[serde(rename = "targetSessionId", skip_serializing_if = "Option::is_none")]
+        target_session_id: Option<String>,
     },
     #[serde(rename = "tool")]
     Tool {
@@ -646,6 +650,7 @@ struct ProjectionData {
     active_assistant: Option<(EventId, usize)>,
     active_tools: BTreeMap<EventId, usize>,
     turn_started_at: BTreeMap<EventId, u64>,
+    session_sources: BTreeMap<EventId, String>,
     turn_context_baseline: BTreeMap<EventId, Option<u64>>,
     last_assistant_by_prompt: BTreeMap<EventId, usize>,
     completed_api_usage: BTreeMap<EventId, (EventId, Option<ApiUsage>)>,
@@ -765,6 +770,7 @@ impl ProjectionData {
                         prompt_id: turn.prompt_id,
                         duration_ms: turn.timestamp_ms.saturating_sub(started),
                         token_count,
+                        target_session_id: self.session_sources.get(&turn.prompt_id).cloned(),
                     }));
                 }
                 self.finish_turn(turn.prompt_id, turn.state);
@@ -803,6 +809,7 @@ impl ProjectionData {
                     key: format!("user:{}", prompt.id),
                     revision: prompt.id,
                     content: prompt.content.clone(),
+                    source_session_id: None,
                     images: prompt.images.clone(),
                     timestamp: prompt.timestamp_ms,
                     event_id: prompt.id,
@@ -817,11 +824,27 @@ impl ProjectionData {
             Event::ParentAgentPrompt(prompt) => {
                 Some(self.add_agent_prompt(prompt.id, prompt.timestamp_ms, &prompt.content))
             }
+            Event::SessionPrompt(prompt) => {
+                self.session_sources
+                    .insert(prompt.id, prompt.source_session_id.clone());
+                let index = self.add_agent_prompt(prompt.id, prompt.timestamp_ms, &prompt.content);
+                if let UiPartProjection::User {
+                    source_session_id,
+                    rewindable,
+                    ..
+                } = &mut self.messages[index]
+                {
+                    *source_session_id = Some(prompt.source_session_id.clone());
+                    *rewindable = true;
+                }
+                Some(index)
+            }
             Event::FollowUpPrompt(prompt) => {
                 let index = self.append(UiPartProjection::User {
                     key: format!("user:{}", prompt.id),
                     revision: prompt.id,
                     content: prompt.content.clone(),
+                    source_session_id: None,
                     images: prompt.images.clone(),
                     timestamp: prompt.timestamp_ms,
                     event_id: prompt.id,
@@ -1136,6 +1159,7 @@ impl ProjectionData {
             key: format!("agent-prompt:{id}"),
             revision: id,
             content: content.to_owned(),
+            source_session_id: None,
             images: Vec::new(),
             timestamp,
             event_id: id,
@@ -1880,6 +1904,61 @@ mod tests {
             orchestrators: Vec::<String>::new().into(),
             default_orchestrator: "main-agent".into(),
         }
+    }
+
+    #[test]
+    fn peer_prompt_and_normal_final_keep_source_and_target_in_incremental_projection() {
+        let mut edb = EventDataBase::new();
+        edb.append_agent_kind_def(crate::event::AgentKind::Primary, "main-agent", None, None)
+            .unwrap();
+        let prompt = edb
+            .append_session_prompt(
+                "s-a1b2c3d4".into(),
+                "request".into(),
+                "complete <agent> text".into(),
+            )
+            .unwrap();
+        edb.append_agent_turn(prompt, prompt, AgentTurnState::Started, "")
+            .unwrap();
+        let initial = agent(edb.events().to_vec(), 0);
+        let mut store = UiProjectionStore::new(&initial, None).unwrap();
+        let source = serde_json::to_value(&store.data.messages[0]).unwrap();
+        assert_eq!(source["sourceSessionId"], "s-a1b2c3d4");
+        assert_eq!(source["content"], "complete <agent> text");
+        assert_eq!(source["rewindable"], true);
+        let api = edb.append_api_requesting(prompt).unwrap();
+        edb.append_api_state(api, prompt, ApiState::Streaming, "")
+            .unwrap();
+        edb.append_assist_response(prompt, "normal final", true)
+            .unwrap();
+        edb.append_api_state(api, prompt, ApiState::Completed, "")
+            .unwrap();
+        edb.append_agent_turn(prompt, prompt, AgentTurnState::Completed, "")
+            .unwrap();
+        let completed = agent(edb.events().to_vec(), 0);
+        store.synchronize(&completed, None).unwrap();
+        let value = serde_json::to_value(&store.data.messages).unwrap();
+        let toolbar = value
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|part| part["kind"] == "turn-toolbar")
+            .unwrap();
+        assert_eq!(toolbar["targetSessionId"], "s-a1b2c3d4");
+        assert_eq!(
+            value,
+            serde_json::to_value(
+                &UiProjectionStore::new(&completed, None)
+                    .unwrap()
+                    .data
+                    .messages
+            )
+            .unwrap()
+        );
+        edb.rewind_to_event(prompt).unwrap();
+        let rewound = agent(edb.events().to_vec(), edb.mutation_revision());
+        store.synchronize(&rewound, None).unwrap();
+        assert!(store.data.messages.is_empty());
     }
 
     #[test]

@@ -124,6 +124,7 @@ pub struct ChatProjection {
     active_assistant: Option<(EventId, usize)>,
     active_tools: BTreeMap<EventId, usize>,
     turn_started_at: BTreeMap<EventId, u64>,
+    session_sources: BTreeMap<EventId, String>,
     turn_context_baseline: BTreeMap<EventId, Option<u64>>,
     last_assistant_by_prompt: BTreeMap<EventId, usize>,
     completed_api_usage: BTreeMap<EventId, (EventId, Option<ApiUsage>)>,
@@ -268,7 +269,11 @@ impl ChatProjection {
                     self.messages.push(ChatMessage {
                         kind: ChatBlockKind::TurnToolbar,
                         content: format!(
-                            "{} · {}",
+                            "{}用时 {} · {}",
+                            self.session_sources
+                                .get(&turn.prompt_id)
+                                .map(|source| format!("回复给会话 {source} · "))
+                                .unwrap_or_default(),
                             format_turn_elapsed(turn.timestamp_ms.saturating_sub(*started_at_ms),),
                             format_turn_tokens(tokens),
                         ),
@@ -320,6 +325,20 @@ impl ChatProjection {
                 self.messages.push(ChatMessage {
                     kind: ChatBlockKind::User,
                     content: prompt.content.clone(),
+                    timestamp_ms: prompt.timestamp_ms,
+                    tool: None,
+                });
+                self.active_assistant = None;
+            }
+            Event::SessionPrompt(prompt) => {
+                self.session_sources
+                    .insert(prompt.id, prompt.source_session_id.clone());
+                self.turn_started_at.insert(prompt.id, prompt.timestamp_ms);
+                self.turn_context_baseline
+                    .insert(prompt.id, self.api_usage.map(|usage| usage.total_tokens));
+                self.messages.push(ChatMessage {
+                    kind: ChatBlockKind::User,
+                    content: format!("来自会话 {}\n{}", prompt.source_session_id, prompt.content),
                     timestamp_ms: prompt.timestamp_ms,
                     tool: None,
                 });
@@ -2873,6 +2892,13 @@ fn rewind_choices(events: &[Event]) -> Result<Vec<RewindChoice>> {
             Event::UserPrompt(prompt) => Some(RewindChoice {
                 event_id: prompt.id,
                 kind: RewindChoiceKind::UserPrompt(prompt.content.clone()),
+            }),
+            Event::SessionPrompt(prompt) => Some(RewindChoice {
+                event_id: prompt.id,
+                kind: RewindChoiceKind::UserPrompt(format!(
+                    "来自会话 {} · {}",
+                    prompt.source_session_id, prompt.content
+                )),
             }),
             Event::ContextCleared(cleared) => Some(RewindChoice {
                 event_id: cleared.id,
@@ -5641,7 +5667,7 @@ fn chat_rows(
             (ChatBlockKind::TurnToolbar, None) => {
                 rows.push(UiRow::new(
                     format!(
-                        "  ▶ 用时 {} · {}",
+                        "  ▶ {} · {}",
                         message.content,
                         format_turn_completed_at(message.timestamp_ms),
                     ),
@@ -7593,7 +7619,7 @@ mod tests {
         assert_eq!(full.messages[2].kind, ChatBlockKind::ToolCall);
         assert_eq!(full.messages[3].kind, ChatBlockKind::Assistant);
         assert_eq!(full.messages[4].kind, ChatBlockKind::TurnToolbar);
-        assert_eq!(full.messages[4].content, "1h 43m 03s · 4.0k");
+        assert_eq!(full.messages[4].content, "用时 1h 43m 03s · 4.0k");
         let completed_label = format_turn_completed_at(completed_at_ms);
 
         let rows = chat_rows(&full, 80, false, completed_at_ms);
@@ -8224,6 +8250,43 @@ mod tests {
         assert_eq!(projection.messages[0].content, "first");
         assert_eq!(projection.messages[1].kind, ChatBlockKind::User);
         assert_eq!(projection.messages[1].content, "while running");
+    }
+
+    #[test]
+    fn peer_prompt_and_final_replay_preserve_reply_identity_and_rewind_choice() {
+        let mut edb = EventDataBase::new();
+        let prompt = edb
+            .append_session_prompt("s-a1b2c3d4".into(), "request".into(), "peer input".into())
+            .unwrap();
+        edb.append_agent_turn(prompt, prompt, crate::event::AgentTurnState::Started, "")
+            .unwrap();
+        let api = edb.append_api_requesting(prompt).unwrap();
+        edb.append_api_state(api, prompt, ApiState::Streaming, "")
+            .unwrap();
+        edb.append_assist_response(prompt, "ordinary final", true)
+            .unwrap();
+        edb.append_api_state(api, prompt, ApiState::Completed, "")
+            .unwrap();
+        edb.append_agent_turn(prompt, prompt, crate::event::AgentTurnState::Completed, "")
+            .unwrap();
+        let projection = ChatProjection::replay_events(edb.events()).unwrap();
+        assert_eq!(
+            projection.messages[0].content,
+            "来自会话 s-a1b2c3d4\npeer input"
+        );
+        assert!(
+            projection
+                .messages
+                .iter()
+                .any(|message| message.kind == ChatBlockKind::TurnToolbar
+                    && message.content.contains("回复给会话 s-a1b2c3d4"))
+        );
+        assert!(
+            rewind_choices(edb.events())
+                .unwrap()
+                .iter()
+                .any(|choice| choice.event_id == prompt)
+        );
     }
 
     #[test]

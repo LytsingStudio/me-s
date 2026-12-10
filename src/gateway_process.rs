@@ -41,7 +41,11 @@ pub struct ManagedProcess {
 }
 
 impl ManagedProcess {
-    pub fn start(me_s: &Path, workspace: &Path) -> Result<Self> {
+    pub fn start(
+        me_s: &Path,
+        workspace: &Path,
+        session_parent: crate::managed_protocol::SessionParent,
+    ) -> Result<Self> {
         if !me_s.is_file() {
             return Err(format!("me-s executable was not found at {}", me_s.display()).into());
         }
@@ -53,7 +57,7 @@ impl ManagedProcess {
         let mut attempts = 0;
         while attempts < START_ATTEMPTS {
             attempts += 1;
-            match Self::start_once(me_s, &canonical_workspace) {
+            match Self::start_once(me_s, &canonical_workspace, session_parent.clone()) {
                 Ok(process) => return Ok(process),
                 Err(error) => {
                     last_error = Some(error);
@@ -66,13 +70,18 @@ impl ManagedProcess {
         Err(format!("unable to start Workspace after {attempts} {attempt_label}: {error}").into())
     }
 
-    fn start_once(me_s: &Path, workspace: &Path) -> Result<Self> {
+    fn start_once(
+        me_s: &Path,
+        workspace: &Path,
+        session_parent: crate::managed_protocol::SessionParent,
+    ) -> Result<Self> {
         let port = available_port()?;
         let launch = ManagedLaunchConfig {
             protocol_version: MANAGED_PROTOCOL_VERSION,
             port,
             token: random_hex_secret(32)?,
             instance_nonce: random_hex_secret(16)?,
+            session_parent: Some(session_parent),
         };
         let mut command = Command::new(me_s);
         command

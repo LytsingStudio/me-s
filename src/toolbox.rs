@@ -371,6 +371,7 @@ impl ToolboxRuntime {
                     | compact::TOOLBOX_NAME
                     | image_toolbox::TOOLBOX_NAME
                     | gais::TOOLBOX_NAME
+                    | crate::session::TOOLBOX_NAME
             ) {
                 return Err(format!(
                     "toolbox namespace {toolbox} is reserved for a native me toolbox"
@@ -579,11 +580,13 @@ fn native_catalog_parts() -> (Vec<ToolboxTool>, Vec<(String, String)>) {
     let (compact_tools, compact_brief) = compact::catalog_parts();
     let (image_tools, image_brief) = image_toolbox::catalog_parts(false);
     let (gais_tools, gais_brief) = gais::catalog_parts();
+    let (session_tools, session_brief) = crate::session::catalog_parts();
     tools.extend(title_tools);
     tools.extend(workmap_tools);
     tools.extend(compact_tools);
     tools.extend(image_tools);
     tools.extend(gais_tools);
+    tools.extend(session_tools);
     (
         tools,
         vec![
@@ -592,6 +595,7 @@ fn native_catalog_parts() -> (Vec<ToolboxTool>, Vec<(String, String)>) {
             compact_brief,
             image_brief,
             gais_brief,
+            session_brief,
         ],
     )
 }
@@ -2545,7 +2549,7 @@ for line in sys.stdin:
         output = "metadata"
     print(json.dumps({"id": request["id"], "type": "result", "output": output}), flush=True)
 "#;
-        for namespace in ["Agent", "SetTitle", "WorkMap", "Compact"] {
+        for namespace in ["Agent", "SetTitle", "WorkMap", "Compact", "Session"] {
             let script = directory.join(format!("{namespace}.py"));
             fs::write(&script, source).unwrap();
             let python = Python312::resolve_at(&workspace.join("global"))
@@ -2910,7 +2914,7 @@ for line in sys.stdin:
         let embedded_directory = python.path_directory.clone();
         let runtime =
             Arc::new(ToolboxRuntime::load_with_python(&workspace, vec![script], python).unwrap());
-        assert_eq!(runtime.catalog().tools().len(), 32);
+        assert_eq!(runtime.catalog().tools().len(), 36);
         assert_eq!(
             runtime.catalog().result_token_limit("Probe.Echo"),
             DEFAULT_TOOL_RESULT_TOKEN_LIMIT

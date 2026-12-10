@@ -12,6 +12,9 @@ pub fn truncate_for_model(tool_name: &str, value: Value, limit: usize) -> Value 
 }
 
 fn truncate_for_model_with_limit(tool_name: &str, mut value: Value, limit: usize) -> Value {
+    if tool_name == crate::session::ASK {
+        return with_truncate_flag(value, false, None);
+    }
     normalize_legacy_tool_result(tool_name, &mut value);
     let original = with_truncate_flag(value.clone(), false, None);
     if estimate_tokens(&original) <= limit {
@@ -115,6 +118,29 @@ impl TruncationState {
                 self.truncate_detail_prefix(&mut next, "opened_page_ids", "opened_pages")
             }
             "Agent.Wait" => self.truncate_wait(&mut next),
+            "Session.Find" => self.truncate_detail_prefix(&mut next, "sessions", "sessions"),
+            "Session.ViewChatHistory" => {
+                let changed = self.truncate_detail_prefix(&mut next, "turns", "turns");
+                if changed && let Some(detail) = detail_mut(&mut next) {
+                    let first = detail
+                        .get("turns")
+                        .and_then(Value::as_array)
+                        .and_then(|turns| turns.first())
+                        .and_then(|turn| turn.get("turn"))
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    let last = detail
+                        .get("turns")
+                        .and_then(Value::as_array)
+                        .and_then(|turns| turns.last())
+                        .and_then(|turn| turn.get("turn"))
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    detail["retained_start_turn"] = first;
+                    detail["retained_end_turn"] = last;
+                }
+                changed
+            }
             name if name.starts_with("GAIS.") => self.truncate_gais(&mut next),
             name if name.starts_with("WorkMap.") => self.truncate_workmap(&mut next),
             _ => false,
@@ -640,6 +666,8 @@ fn strategy_name(tool_name: &str) -> &'static str {
         | "WebBrowser.Pages"
         | "WebBrowser.RequireHumanAction"
         | "WebBrowser.Click"
+        | "Session.Find"
+        | "Session.ViewChatHistory"
         | "Agent.Wait" => "drop_oldest",
         name if name.starts_with("GAIS.") => "structure_aware",
         name if name.starts_with("WorkMap.") => "structure_aware",
@@ -1752,6 +1780,35 @@ mod tests {
             2
         );
         assert!(original["result"]["detail"]["data"]["models"][0]["description"].is_string());
+    }
+
+    #[test]
+    fn session_answers_bypass_the_budget_and_history_removes_only_whole_old_turns() {
+        let answer = "完整答复🦀".repeat(10_000);
+        let result = truncate_for_model_with_limit(
+            "Session.Ask",
+            wrapper(json!({"session_id":"s-a1b2c3d4","reply":answer})),
+            100,
+        );
+        assert_eq!(result["truncate"], false);
+        assert_eq!(result["result"]["detail"]["reply"], answer);
+        let turns = (1..=30).map(|turn| json!({"turn":turn,"state":"completed","inputs":[{"kind":"agent_prompt","source_session_id":"s-a1b2c3d4","content":"full old input ".repeat(80)}],"answer":"full answer ".repeat(50)})).collect::<Vec<_>>();
+        let result = truncate_for_model_with_limit(
+            "Session.ViewChatHistory",
+            wrapper(
+                json!({"session_id":"s-a1b2c3d4","requested_start_turn":1,"requested_end_turn":30,"turns":turns}),
+            ),
+            2000,
+        );
+        assert_eq!(result["truncate"], true);
+        let detail = &result["result"]["detail"];
+        let kept = detail["turns"].as_array().unwrap();
+        assert!(!kept.is_empty());
+        let first = kept[0]["turn"].as_u64().unwrap() as usize;
+        assert!(first > 1);
+        assert_eq!(kept, &turns[first - 1..]);
+        assert_eq!(detail["retained_start_turn"], first);
+        assert_eq!(detail["retained_end_turn"], 30);
     }
 
     #[test]

@@ -106,6 +106,8 @@ pub struct Gateway {
     shutting_down: AtomicBool,
     proxy_client: reqwest::blocking::Client,
     download_proxy_client: reqwest::blocking::Client,
+    session_broker: crate::session::SessionBroker,
+    session_server: crate::session_transport::ParentServer,
 }
 
 impl Gateway {
@@ -119,8 +121,10 @@ impl Gateway {
         workspace_bootstrap::initialize_if_missing(&root, &global.default_model)?;
         let me_s = me_s_executable()?;
         let mut state = GatewayState::load(&root)?;
-        let builtin = ManagedProcess::start(&me_s, &root)
-            .map_err(|error| format!("无法启动聊天工作区：{error}"))?;
+        let session_server = crate::session_transport::ParentServer::start()?;
+        let builtin =
+            ManagedProcess::start(&me_s, &root, session_server.route(BUILTIN_WORKSPACE_ID))
+                .map_err(|error| format!("无法启动聊天工作区：{error}"))?;
         let gateway = Arc::new(Self {
             root: root.clone(),
             me_s,
@@ -145,7 +149,10 @@ impl Gateway {
                 .retry(reqwest::retry::never())
                 .connect_timeout(Duration::from_secs(2))
                 .build()?,
+            session_broker: crate::session::SessionBroker::default(),
+            session_server,
         });
+        gateway.session_server.attach(&gateway)?;
 
         let mut restored = Vec::new();
         let mut paths = HashSet::from([root]);
@@ -161,7 +168,11 @@ impl Gateway {
             if !paths.insert(path.clone()) {
                 continue;
             }
-            match ManagedProcess::start(&gateway.me_s, &path) {
+            match ManagedProcess::start(
+                &gateway.me_s,
+                &path,
+                gateway.session_server.route(&record.id),
+            ) {
                 Ok(process) => {
                     gateway
                         .processes
@@ -281,7 +292,7 @@ impl Gateway {
             }
         }
         let id = self.new_workspace_id(&state)?;
-        let process = ManagedProcess::start(&self.me_s, &path)?;
+        let process = ManagedProcess::start(&self.me_s, &path, self.session_server.route(&id))?;
         let mut updated = state.clone();
         updated.external_workspaces.push(WorkspaceRecord {
             id: id.clone(),
@@ -351,6 +362,7 @@ impl Gateway {
             .lock()
             .map_err(|_| "gateway process registry is unavailable")?
             .remove(id);
+        self.session_broker.remove_workspace(id);
         Ok(())
     }
 
@@ -413,6 +425,7 @@ impl Gateway {
             .map_err(|_| "gateway state is unavailable")?;
         let mut updated = state.clone();
         for id in failed {
+            self.session_broker.remove_workspace(&id);
             if let Some(index) = updated
                 .external_workspaces
                 .iter()
@@ -653,6 +666,32 @@ impl Gateway {
         Ok(())
     }
 
+    pub(crate) fn session_request(
+        &self,
+        caller: &str,
+        workspace_id: &str,
+        operation: crate::session::SessionOperation,
+    ) -> Result<serde_json::Value> {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err("session parent stopped".into());
+        }
+        self.session_broker
+            .execute(self, caller, workspace_id, operation)
+    }
+
+    fn session_host_request(
+        &self,
+        workspace_id: &str,
+        request: crate::session_transport::HostRequest,
+    ) -> Result<serde_json::Value> {
+        crate::session_transport::request(
+            &self.process_route(workspace_id)?,
+            &self.proxy_client,
+            crate::session_transport::HOST_PATH,
+            &request,
+        )
+    }
+
     pub fn shutdown(&self) {
         if self.shutting_down.swap(true, Ordering::AcqRel) {
             return;
@@ -698,6 +737,96 @@ impl Gateway {
                 notices.pop_front();
             }
         }
+    }
+}
+
+impl crate::session::SessionHost for Gateway {
+    fn directory(&self) -> Result<Vec<crate::session::SessionInfo>> {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err("session parent stopped".into());
+        }
+        let routes = self
+            .processes
+            .lock()
+            .map_err(|_| "gateway process registry is unavailable")?
+            .iter()
+            .map(|(id, process)| (id.clone(), process.route()))
+            .collect::<Vec<_>>();
+        let mut sessions = Vec::new();
+        for (id, route) in routes {
+            let value = crate::session_transport::request(
+                &route,
+                &self.proxy_client,
+                crate::session_transport::HOST_PATH,
+                &crate::session_transport::HostRequest::Directory,
+            )?;
+            let mut items: Vec<crate::session::SessionInfo> = serde_json::from_value(value)?;
+            for item in &mut items {
+                item.workspace_id = id.clone();
+            }
+            sessions.extend(items);
+        }
+        Ok(sessions)
+    }
+
+    fn submit(
+        &self,
+        target: &crate::session::SessionInfo,
+        source: &str,
+        request_id: &str,
+        prompt: String,
+    ) -> Result<crate::session::SubmissionReceipt> {
+        Ok(serde_json::from_value(self.session_host_request(
+            &target.workspace_id,
+            crate::session_transport::HostRequest::Submit {
+                target: target.clone(),
+                source: source.to_owned(),
+                request_id: request_id.to_owned(),
+                prompt,
+            },
+        )?)?)
+    }
+
+    fn state(
+        &self,
+        target: &crate::session::SessionInfo,
+        request_id: &str,
+        receipt: &crate::session::SubmissionReceipt,
+    ) -> Result<crate::session::AskState> {
+        Ok(serde_json::from_value(self.session_host_request(
+            &target.workspace_id,
+            crate::session_transport::HostRequest::State {
+                target: target.clone(),
+                request_id: request_id.to_owned(),
+                receipt: receipt.clone(),
+            },
+        )?)?)
+    }
+
+    fn history(
+        &self,
+        target: &crate::session::SessionInfo,
+    ) -> Result<Vec<crate::session::HistoryTurn>> {
+        Ok(serde_json::from_value(self.session_host_request(
+            &target.workspace_id,
+            crate::session_transport::HostRequest::History {
+                target: target.clone(),
+            },
+        )?)?)
+    }
+
+    fn waiting(
+        &self,
+        source: &crate::session::SessionInfo,
+        tool_call_id: crate::event::EventId,
+    ) -> Result<bool> {
+        Ok(serde_json::from_value(self.session_host_request(
+            &source.workspace_id,
+            crate::session_transport::HostRequest::Waiting {
+                source: source.clone(),
+                tool_call_id,
+            },
+        )?)?)
     }
 }
 

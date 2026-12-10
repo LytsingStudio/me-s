@@ -13,8 +13,8 @@ use std::fs::File;
 use std::os::unix::fs::PermissionsExt;
 
 pub(crate) const COMPATIBILITY_BASELINE_VERSION: u8 = 29;
-pub(crate) const CURRENT_FILE_VERSION: u8 = 42;
-pub(crate) const CURRENT_FILE_MAGIC: [u8; 8] = *b"MEDB\x2a\0\0\0";
+pub(crate) const CURRENT_FILE_VERSION: u8 = 43;
+pub(crate) const CURRENT_FILE_MAGIC: [u8; 8] = *b"MEDB\x2b\0\0\0";
 const FILE_SIGNATURE: &[u8; 4] = b"MEDB";
 const FILE_MAGIC_SIZE: usize = 8;
 const FILE_HEADER_SIZE: usize = 16;
@@ -93,6 +93,11 @@ const MIGRATION_STEPS: &[MigrationStep] = &[
         from: 41,
         to: 42,
         migrate: migrate_v41_to_v42,
+    },
+    MigrationStep {
+        from: 42,
+        to: 43,
+        migrate: migrate_v42_to_v43,
     },
 ];
 
@@ -273,6 +278,12 @@ fn migrate_v41_to_v42(mut bytes: Vec<u8>) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+fn migrate_v42_to_v43(mut bytes: Vec<u8>) -> Result<Vec<u8>> {
+    validate_header_for_version(&bytes, 42)?;
+    bytes[FILE_SIGNATURE.len()] = 43;
+    Ok(bytes)
+}
+
 fn migration_temp_path(path: &Path) -> Result<PathBuf> {
     let parent = path.parent().ok_or("EDB path has no parent")?;
     let file_name = path
@@ -362,8 +373,8 @@ mod tests {
         source[8..16].copy_from_slice(&42_u64.to_le_bytes());
         let planned = plan(&source).unwrap().unwrap();
         assert_eq!(planned.source_version, 29);
-        assert_eq!(planned.target_version, 42);
-        assert_eq!(planned.bytes[4], 42);
+        assert_eq!(planned.target_version, CURRENT_FILE_VERSION);
+        assert_eq!(planned.bytes[4], CURRENT_FILE_VERSION);
         assert!(planned.bytes.len() > source.len());
         assert!(plan(&planned.bytes).unwrap().is_none());
     }
@@ -374,8 +385,8 @@ mod tests {
         source[8..16].copy_from_slice(&77_u64.to_le_bytes());
         let planned = plan(&source).unwrap().unwrap();
         assert_eq!(planned.source_version, 30);
-        assert_eq!(planned.target_version, 42);
-        assert_eq!(planned.bytes[4], 42);
+        assert_eq!(planned.target_version, CURRENT_FILE_VERSION);
+        assert_eq!(planned.bytes[4], CURRENT_FILE_VERSION);
         assert!(planned.bytes.len() > source.len());
     }
 
@@ -385,8 +396,8 @@ mod tests {
         source[8..16].copy_from_slice(&91_u64.to_le_bytes());
         let planned = plan(&source).unwrap().unwrap();
         assert_eq!(planned.source_version, 31);
-        assert_eq!(planned.target_version, 42);
-        assert_eq!(planned.bytes[4], 42);
+        assert_eq!(planned.target_version, CURRENT_FILE_VERSION);
+        assert_eq!(planned.bytes[4], CURRENT_FILE_VERSION);
         assert!(planned.bytes.len() > source.len());
     }
 
@@ -400,17 +411,38 @@ mod tests {
         );
         let v38 = plan(&header(38)).unwrap().unwrap();
         assert_eq!(v38.source_version, 38);
-        assert_eq!(v38.target_version, 42);
-        assert_eq!(v38.bytes[4], 42);
+        assert_eq!(v38.target_version, CURRENT_FILE_VERSION);
+        assert_eq!(v38.bytes[4], CURRENT_FILE_VERSION);
         let v39 = plan(&header(39)).unwrap().unwrap();
         assert_eq!(v39.source_version, 39);
-        assert_eq!(v39.target_version, 42);
-        assert_eq!(v39.bytes[4], 42);
+        assert_eq!(v39.target_version, CURRENT_FILE_VERSION);
+        assert_eq!(v39.bytes[4], CURRENT_FILE_VERSION);
         let v40 = plan(&header(40)).unwrap().unwrap();
-        assert_eq!(v40.target_version, 42);
-        assert_eq!(plan(&header(41)).unwrap().unwrap().target_version, 42);
-        assert!(plan(&header(42)).unwrap().is_none());
-        assert!(plan(&header(43)).unwrap_err().to_string().contains("newer"));
+        assert_eq!(v40.target_version, CURRENT_FILE_VERSION);
+        assert_eq!(
+            plan(&header(41)).unwrap().unwrap().target_version,
+            CURRENT_FILE_VERSION
+        );
+        assert_eq!(
+            plan(&header(42)).unwrap().unwrap().target_version,
+            CURRENT_FILE_VERSION
+        );
+        assert!(plan(&header(CURRENT_FILE_VERSION)).unwrap().is_none());
+        assert!(
+            plan(&header(CURRENT_FILE_VERSION + 1))
+                .unwrap_err()
+                .to_string()
+                .contains("newer")
+        );
         assert!(plan(b"MEDB").is_err());
+    }
+
+    #[test]
+    fn session_prompt_upgrade_changes_only_the_v42_header() {
+        let source = header(42);
+        let migrated = migrate_v42_to_v43(source.clone()).unwrap();
+        assert_eq!(migrated[4], 43);
+        assert_eq!(&migrated[..4], &source[..4]);
+        assert_eq!(&migrated[5..], &source[5..]);
     }
 }

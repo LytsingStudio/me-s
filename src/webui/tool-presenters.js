@@ -20,6 +20,7 @@
     "WebBrowser.Press", "WebBrowser.Scroll", "WebBrowser.RequireHumanAction",
     "WebBrowser.Snapshot", "WebBrowser.Pages", "WebBrowser.Back", "WebBrowser.Close",
     "Worker.Ask", "Worker.Wait", "Worker.Stop", "Worker.ClearContext",
+    "Session.Find", "Session.GetInfo", "Session.Ask", "Session.ViewChatHistory",
     "Agent.Create", "Agent.Wait", "Agent.Ask", "Agent.Stop", "Agent.ClearContext", "Agent.Kill",
   ];
 
@@ -1085,6 +1086,52 @@
     summary: (input) => `${input.replacement ? "替换" : "移除"} · ${input.memory_id || ""}`,
     input: (input) => [fieldBlock("原记忆", [["ID", input.memory_id], ["原因", input.reason], ["处理", input.replacement ? "使用新记录替换" : "移除现有记录"]]), ...(input.replacement ? [codeBlock("替换内容", JSON.stringify(input.replacement, null, 2))] : [])],
     output(input, output) { return recordBlocks(output, "记忆已更新"); },
+  });
+
+  function sessionInfoBlocks(info) {
+    return [fieldBlock("会话", [["会话 ID", info.session_id], ["标题", info.title], ["状态", ({ idle: "空闲", busy: "忙" })[info.state] || info.state], ["对话轮数", info.turns], ["创建时间", info.created_at_ms == null ? "" : new Date(info.created_at_ms).toLocaleString("zh-CN")]])];
+  }
+
+  define("Session.Find", {
+    title: "查找会话", icon: "agent",
+    summary: (input) => input.keywords ? quotedPreview(input.keywords) : "全部会话",
+    input: (input) => [fieldBlock("搜索", [["标题关键字", input.keywords || "全部"]])],
+    output(input, output) {
+      return [tableBlock("会话", [{ key: "session_id", label: "会话 ID" }, { key: "title", label: "标题" }, { key: "state", label: "状态" }, { key: "turns", label: "轮数" }], (resultValue(output)?.sessions || []).map((item) => ({ ...item, state: ({ idle: "空闲", busy: "忙" })[item.state] || item.state })))];
+    },
+  });
+
+  define("Session.GetInfo", {
+    title: "查看会话信息", icon: "agent",
+    summary: (input) => input.session_id || "",
+    input: (input) => [fieldBlock("目标会话", [["会话 ID", input.session_id]])],
+    output: (input, output) => sessionInfoBlocks(objectValue(resultValue(output))),
+  });
+
+  define("Session.Ask", {
+    title: "询问会话", icon: "agent",
+    summary: (input) => [input.session_id, quotedPreview(input.prompt)].filter(Boolean).join(" · "),
+    input: (input) => [fieldBlock("目标会话", [["会话 ID", input.session_id]]), codeBlock("询问内容", input.prompt || "")],
+    output: (input, output) => [fieldBlock("答复来源", [["会话 ID", resultValue(output)?.session_id]]), codeBlock("答复", resultValue(output)?.reply || "")],
+  });
+
+  define("Session.ViewChatHistory", {
+    title: "查看会话记录", icon: "agent",
+    summary: (input) => `${input.session_id || ""} · 第 ${input.startTurn ?? 1}–${input.endTurn ?? "最新"} 轮`,
+    input: (input) => [fieldBlock("记录范围", [["会话 ID", input.session_id], ["起始轮", input.startTurn ?? 1], ["截止轮", input.endTurn ?? "最新"]])],
+    output(input, output) {
+      const value = objectValue(resultValue(output));
+      const blocks = [fieldBlock("记录", [["会话 ID", value.session_id], ["起始轮", value.retained_start_turn ?? value.requested_start_turn], ["截止轮", value.retained_end_turn ?? value.requested_end_turn]])];
+      for (const turn of value.turns || []) {
+        blocks.push(fieldBlock(`第 ${turn.turn} 轮`, [["状态", labelState(turn.state)]]));
+        for (const item of turn.inputs || []) {
+          const title = item.kind === "agent_prompt" ? `来自会话 ${item.source_session_id || ""}` : item.kind === "user_follow_up" ? "用户追问" : "用户消息";
+          blocks.push(codeBlock(title, item.content));
+        }
+        if (turn.answer != null) blocks.push(codeBlock("答复", turn.answer));
+      }
+      return blocks;
+    },
   });
 
   function workerOutputBlocks(output) {

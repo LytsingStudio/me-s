@@ -50,6 +50,7 @@ pub struct ManagedWebAccess {
     pub instance_nonce: String,
     pub workspace_path: String,
     pub terminate: Arc<AtomicBool>,
+    pub workspace: Option<crate::workspace::WorkspaceHandle>,
 }
 const INDEX_HTML: &str = include_str!("webui/index.html");
 const APP_JS: &str = include_str!("webui/app.js");
@@ -735,6 +736,16 @@ fn route_managed(
     let url = request.url().to_owned();
     let (path, query) = split_url(&url);
     match (request.method(), path) {
+        (&Method::Post, crate::session_transport::HOST_PATH) if query.is_none() => {
+            let input: crate::session_transport::HostRequest =
+                read_json(request, me_transport::MAX_REQUEST_BYTES)?;
+            let result = managed
+                .workspace
+                .as_ref()
+                .ok_or_else(|| "session workspace is unavailable".into())
+                .and_then(|workspace| input.execute(workspace));
+            Ok(crate::session_transport::response(result))
+        }
         (&Method::Get, MANAGED_READY_PATH) => Ok(json_response(
             StatusCode(200),
             &ManagedReadyResponse {
@@ -1954,6 +1965,7 @@ struct AgentMetadata {
     parent_agent_id: Option<String>,
     orchestrator: String,
     edb_id: String,
+    session_id: String,
     edb_path: String,
     edb_size_bytes: u64,
     event_count: usize,
@@ -1997,6 +2009,7 @@ fn snapshot_metadata(snapshot: UiSnapshot, include_event_hashes: bool) -> Snapsh
             kind: agent.kind.to_string(),
             parent_agent_id: agent.parent_agent_id.map(|id| id.to_string()),
             orchestrator: agent.orchestrator_name,
+            session_id: crate::session::session_id(&agent.edb_id),
             edb_id: agent.edb_id,
             edb_path: crate::host_path::public_host_path(&agent.edb_path),
             edb_size_bytes: agent.edb_size_bytes,
@@ -3241,6 +3254,7 @@ mod tests {
                         instance_nonce: "image-test".into(),
                         workspace_path: directory.to_string_lossy().into_owned(),
                         terminate: Arc::new(AtomicBool::new(false)),
+                        workspace: None,
                     },
                 )
                 .unwrap()
@@ -3359,6 +3373,7 @@ mod tests {
                             instance_nonce: "paste".into(),
                             workspace_path: directory.to_string_lossy().into_owned(),
                             terminate: Arc::new(AtomicBool::new(false)),
+                            workspace: None,
                         },
                     )
                     .unwrap()
@@ -4433,9 +4448,9 @@ mod tests {
         assert!(!INDEX_HTML.contains("id=\"status-orchestrator\""));
         assert!(!INDEX_HTML.contains("<strong>me</strong>"));
         assert!(STYLE_CSS.contains("justify-content: space-between"));
-        assert!(
-            STYLE_CSS.contains(".status-context-selector { flex: 0 0 auto; margin-left: auto;")
-        );
+        assert!(STYLE_CSS.contains(".status-secondary { display: inline-flex; flex: 0 0 auto;"));
+        assert!(STYLE_CSS.contains(".status-context-selector { flex: 0 0 auto;"));
+        assert!(INDEX_HTML.contains("id=\"status-session-id\""));
         assert!(APP_JS.contains("openChoice(\"创建新的会话？\""));
         assert!(APP_JS.contains("选择 Agent 类型。创建后不可更改。"));
         assert!(APP_JS.contains("标准 (main-agent)"));
@@ -4956,7 +4971,8 @@ mod tests {
         assert!(APP_JS.contains("`${hours}h ${String(minutes).padStart(2, \"0\")}m ${String(seconds).padStart(2, \"0\")}s`"));
         assert!(APP_JS.contains("return `${seconds}s`;"));
         assert!(APP_JS.contains("aria-label=\"本轮用时\""));
-        assert!(APP_JS.contains("<span>▶ 用时 ${formatTurnElapsed(message.durationMs)} · ${formatTurnTokens(message.tokenCount)} · ${formatTurnCompletedAt(message.timestamp)}</span>"));
+        assert!(APP_JS.contains("回复给会话 ${escapeHtml(message.targetSessionId)} · "));
+        assert!(APP_JS.contains("用时 ${formatTurnElapsed(message.durationMs)} · ${formatTurnTokens(message.tokenCount)} · ${formatTurnCompletedAt(message.timestamp)}</span>"));
         assert!(STYLE_CSS.contains(".message-block.turn-toolbar"));
         assert!(STYLE_CSS.contains(".message-block.turn-toolbar span"));
         assert!(STYLE_CSS.contains("font-variant-numeric: tabular-nums"));

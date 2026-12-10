@@ -107,6 +107,8 @@ struct WorkspaceShared {
     agent_creation: Mutex<()>,
     agents: Mutex<Vec<AgentEntry>>,
     revision: AtomicU64,
+    session_broker: crate::session::SessionBroker,
+    session_parent: Mutex<Option<Arc<crate::session_transport::ParentClient>>>,
 }
 
 #[derive(Clone)]
@@ -205,6 +207,8 @@ impl Workspace {
                 agent_creation: Mutex::new(()),
                 agents: Mutex::new(Vec::new()),
                 revision: AtomicU64::new(0),
+                session_broker: crate::session::SessionBroker::default(),
+                session_parent: Mutex::new(None),
             }),
         };
         for path in paths {
@@ -623,6 +627,55 @@ impl WorkspaceHandle {
         *current = config;
         self.bump_revision();
         Ok(())
+    }
+
+    pub(crate) fn attach_session_parent(
+        &self,
+        parent: crate::managed_protocol::SessionParent,
+    ) -> Result<()> {
+        *self
+            .shared
+            .session_parent
+            .lock()
+            .map_err(|_| "session parent is unavailable")? = Some(Arc::new(
+            crate::session_transport::ParentClient::new(parent)?,
+        ));
+        Ok(())
+    }
+
+    pub(crate) fn session_request(
+        &self,
+        caller: &str,
+        operation: crate::session::SessionOperation,
+    ) -> Result<serde_json::Value> {
+        let parent = self
+            .shared
+            .session_parent
+            .lock()
+            .map_err(|_| "session parent is unavailable")?
+            .clone();
+        match parent {
+            Some(parent) => parent.execute(caller, operation),
+            None => self
+                .shared
+                .session_broker
+                .execute(self, caller, "", operation),
+        }
+    }
+
+    fn with_session_runtime<T>(
+        &self,
+        target: &crate::session::SessionInfo,
+        operation: impl FnOnce(&AgentRuntime) -> Result<T>,
+    ) -> Result<T> {
+        self.with_runtime(&AgentId::new(target.agent_id.clone())?, |runtime| {
+            if runtime.edb_id() != target.edb_id
+                || !runtime.session_snapshot(|events| Ok(crate::session::eligible(events)))?
+            {
+                return Err("未匹配到会话".into());
+            }
+            operation(runtime)
+        })
     }
 
     pub fn agent_ids(&self) -> Result<Vec<AgentId>> {
@@ -1368,6 +1421,105 @@ fn remove_agent_temporary_directory(path: &Path) -> Result<()> {
             path.display()
         )
         .into()),
+    }
+}
+
+impl crate::session::SessionHost for WorkspaceHandle {
+    fn directory(&self) -> Result<Vec<crate::session::SessionInfo>> {
+        let mut sessions = Vec::new();
+        for (id, runtime) in self.runtime_entries()? {
+            let runtime = runtime
+                .lock()
+                .map_err(|_| "Agent runtime lock is poisoned")?;
+            let busy = runtime.session_busy()?;
+            if let Some(info) = runtime.session_snapshot(|events| {
+                if !crate::session::eligible(events) {
+                    return Ok(None);
+                }
+                Ok(Some(crate::session::SessionInfo {
+                    session_id: crate::session::session_id(runtime.edb_id()),
+                    title: agent_title::current_title(events)
+                        .unwrap_or(id.as_str())
+                        .to_owned(),
+                    busy,
+                    turns: events
+                        .iter()
+                        .filter(|event| {
+                            matches!(event, Event::UserPrompt(_) | Event::SessionPrompt(_))
+                        })
+                        .count(),
+                    created_at_ms: events.first().map(Event::timestamp_ms).unwrap_or_default(),
+                    agent_id: id.as_str().to_owned(),
+                    edb_id: runtime.edb_id().to_owned(),
+                    workspace_id: String::new(),
+                }))
+            })? {
+                sessions.push(info);
+            }
+        }
+        Ok(sessions)
+    }
+
+    fn submit(
+        &self,
+        target: &crate::session::SessionInfo,
+        source: &str,
+        request_id: &str,
+        prompt: String,
+    ) -> Result<crate::session::SubmissionReceipt> {
+        self.with_session_runtime(target, |runtime| {
+            runtime.submit_session_prompt(source.to_owned(), request_id.to_owned(), prompt)
+        })
+    }
+
+    fn state(
+        &self,
+        target: &crate::session::SessionInfo,
+        request_id: &str,
+        receipt: &crate::session::SubmissionReceipt,
+    ) -> Result<crate::session::AskState> {
+        self.with_session_runtime(target, |runtime| {
+            runtime.session_ask_state(request_id, receipt)
+        })
+    }
+
+    fn history(
+        &self,
+        target: &crate::session::SessionInfo,
+    ) -> Result<Vec<crate::session::HistoryTurn>> {
+        self.with_session_runtime(target, |runtime| {
+            runtime.session_snapshot(|events| Ok(crate::session::history(events)))
+        })
+    }
+
+    fn waiting(&self, source: &crate::session::SessionInfo, tool_call_id: EventId) -> Result<bool> {
+        self.with_session_runtime(source, |runtime| {
+            if !runtime.is_advancing() {
+                return Ok(false);
+            }
+            runtime.session_snapshot(|events| {
+                let Some(call) = events.iter().find_map(|event| match event {
+                    Event::ToolCall(call)
+                        if call.id == tool_call_id && call.name == crate::session::ASK =>
+                    {
+                        Some(call)
+                    }
+                    _ => None,
+                }) else {
+                    return Ok(false);
+                };
+                Ok(!events.iter().any(|event| {
+                    matches!(event,
+                    Event::ToolCallResult(result) if result.tool_call_id == tool_call_id)
+                }) && !events.iter().any(|event| {
+                    matches!(event,
+                        Event::UserTurnAborted(aborted) if aborted.prompt_id == call.prompt_id)
+                }) && events.iter().rev().find_map(|event| match event {
+                    Event::AgentTurn(turn) if turn.prompt_id == call.prompt_id => Some(turn.state),
+                    _ => None,
+                }) == Some(crate::event::AgentTurnState::Started))
+            })
+        })
     }
 }
 

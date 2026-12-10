@@ -59,6 +59,7 @@ pub enum EventKind {
     UserPrompt,
     ManagerPrompt,
     ParentAgentPrompt,
+    SessionPrompt,
     FollowUpPrompt,
     AssistResponse,
     ApiStateUpdate,
@@ -92,6 +93,7 @@ impl std::fmt::Display for EventKind {
             Self::UserPrompt => "user-prompt",
             Self::ManagerPrompt => "manager-prompt",
             Self::ParentAgentPrompt => "parent-agent-prompt",
+            Self::SessionPrompt => "session-prompt",
             Self::FollowUpPrompt => "follow-up-prompt",
             Self::AssistResponse => "assist-response",
             Self::ApiStateUpdate => "api-state-update",
@@ -639,6 +641,15 @@ pub struct ParentAgentPromptEvent {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct SessionPromptEvent {
+    pub id: EventId,
+    pub timestamp_ms: u64,
+    pub source_session_id: String,
+    pub request_id: String,
+    pub content: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct FollowUpPromptEvent {
     pub id: EventId,
     pub timestamp_ms: u64,
@@ -1082,6 +1093,7 @@ pub enum Event {
     UserPrompt(UserPromptEvent),
     ManagerPrompt(ManagerPromptEvent),
     ParentAgentPrompt(ParentAgentPromptEvent),
+    SessionPrompt(SessionPromptEvent),
     FollowUpPrompt(FollowUpPromptEvent),
     AssistResponse(AssistResponseEvent),
     ApiStateUpdate(ApiStateUpdateEvent),
@@ -1111,6 +1123,7 @@ impl Event {
             Self::UserPrompt(prompt) => Some(&prompt.content),
             Self::ManagerPrompt(prompt) => Some(&prompt.content),
             Self::ParentAgentPrompt(prompt) => Some(&prompt.content),
+            Self::SessionPrompt(prompt) => Some(&prompt.content),
             _ => None,
         }
     }
@@ -1128,6 +1141,7 @@ impl Event {
             Self::UserPrompt(event) => event.id,
             Self::ManagerPrompt(event) => event.id,
             Self::ParentAgentPrompt(event) => event.id,
+            Self::SessionPrompt(event) => event.id,
             Self::FollowUpPrompt(event) => event.id,
             Self::AssistResponse(event) => event.id,
             Self::ApiStateUpdate(event) => event.id,
@@ -1161,6 +1175,7 @@ impl Event {
             Self::UserPrompt(_) => EventKind::UserPrompt,
             Self::ManagerPrompt(_) => EventKind::ManagerPrompt,
             Self::ParentAgentPrompt(_) => EventKind::ParentAgentPrompt,
+            Self::SessionPrompt(_) => EventKind::SessionPrompt,
             Self::FollowUpPrompt(_) => EventKind::FollowUpPrompt,
             Self::AssistResponse(_) => EventKind::AssistResponse,
             Self::ApiStateUpdate(_) => EventKind::ApiStateUpdate,
@@ -1194,6 +1209,7 @@ impl Event {
             Self::UserPrompt(event) => event.timestamp_ms,
             Self::ManagerPrompt(event) => event.timestamp_ms,
             Self::ParentAgentPrompt(event) => event.timestamp_ms,
+            Self::SessionPrompt(event) => event.timestamp_ms,
             Self::FollowUpPrompt(event) => event.timestamp_ms,
             Self::AssistResponse(event) => event.timestamp_ms,
             Self::ApiStateUpdate(event) => event.timestamp_ms,
@@ -1497,6 +1513,46 @@ impl_agent_prompt_event_base!(
     24,
     "ParentAgentPromptEvent"
 );
+
+#[allow(non_snake_case)]
+impl EventBase for SessionPromptEvent {
+    fn getID(&self) -> EventId {
+        self.id
+    }
+    fn getTimestamp(&self) -> u64 {
+        self.timestamp_ms
+    }
+    fn getEventKind(&self) -> EventKind {
+        EventKind::SessionPrompt
+    }
+    fn getHash(&self) -> String {
+        stable_hash(
+            self.id,
+            self.timestamp_ms,
+            32,
+            &[],
+            &[],
+            &[&self.source_session_id, &self.request_id, &self.content],
+        )
+    }
+    fn getBriefString(&self) -> String {
+        format!(
+            "SessionPromptEvent(source={}, content={})",
+            self.source_session_id,
+            abbreviated(&self.content, 80)
+        )
+    }
+    fn getDetailString(&self) -> String {
+        format!(
+            "SessionPromptEvent(id={}, timestamp_ms={}, source={}, request={}, content={})",
+            self.id,
+            self.timestamp_ms,
+            quoted(&self.source_session_id),
+            quoted(&self.request_id),
+            quoted(&self.content)
+        )
+    }
+}
 
 #[allow(non_snake_case)]
 impl EventBase for FollowUpPromptEvent {
@@ -2525,6 +2581,7 @@ impl EventBase for Event {
             Self::UserPrompt(event) => event.getID(),
             Self::ManagerPrompt(event) => event.getID(),
             Self::ParentAgentPrompt(event) => event.getID(),
+            Self::SessionPrompt(event) => event.getID(),
             Self::FollowUpPrompt(event) => event.getID(),
             Self::AssistResponse(event) => event.getID(),
             Self::ApiStateUpdate(event) => event.getID(),
@@ -2562,6 +2619,7 @@ impl EventBase for Event {
             Self::UserPrompt(event) => event.getEventKind(),
             Self::ManagerPrompt(event) => event.getEventKind(),
             Self::ParentAgentPrompt(event) => event.getEventKind(),
+            Self::SessionPrompt(event) => event.getEventKind(),
             Self::FollowUpPrompt(event) => event.getEventKind(),
             Self::AssistResponse(event) => event.getEventKind(),
             Self::ApiStateUpdate(event) => event.getEventKind(),
@@ -2595,6 +2653,7 @@ impl EventBase for Event {
             Self::UserPrompt(event) => event.getHash(),
             Self::ManagerPrompt(event) => event.getHash(),
             Self::ParentAgentPrompt(event) => event.getHash(),
+            Self::SessionPrompt(event) => event.getHash(),
             Self::FollowUpPrompt(event) => event.getHash(),
             Self::AssistResponse(event) => event.getHash(),
             Self::ApiStateUpdate(event) => event.getHash(),
@@ -2628,6 +2687,7 @@ impl EventBase for Event {
             Self::UserPrompt(event) => event.getBriefString(),
             Self::ManagerPrompt(event) => event.getBriefString(),
             Self::ParentAgentPrompt(event) => event.getBriefString(),
+            Self::SessionPrompt(event) => event.getBriefString(),
             Self::FollowUpPrompt(event) => event.getBriefString(),
             Self::AssistResponse(event) => event.getBriefString(),
             Self::ApiStateUpdate(event) => event.getBriefString(),
@@ -2661,6 +2721,7 @@ impl EventBase for Event {
             Self::UserPrompt(event) => event.getDetailString(),
             Self::ManagerPrompt(event) => event.getDetailString(),
             Self::ParentAgentPrompt(event) => event.getDetailString(),
+            Self::SessionPrompt(event) => event.getDetailString(),
             Self::FollowUpPrompt(event) => event.getDetailString(),
             Self::AssistResponse(event) => event.getDetailString(),
             Self::ApiStateUpdate(event) => event.getDetailString(),
@@ -3016,6 +3077,24 @@ impl EventDataBase {
             id,
             timestamp_ms,
             content: content.into(),
+        }))?;
+        Ok(id)
+    }
+
+    pub fn append_session_prompt(
+        &mut self,
+        source_session_id: String,
+        request_id: String,
+        content: String,
+    ) -> Result<EventId> {
+        let id = self.next_event_id;
+        let timestamp_ms = self.next_timestamp_ms()?;
+        self.append(Event::SessionPrompt(SessionPromptEvent {
+            id,
+            timestamp_ms,
+            source_session_id,
+            request_id,
+            content,
         }))?;
         Ok(id)
     }
@@ -3946,6 +4025,7 @@ impl EventDataBase {
             .ok_or_else(|| format!("rewind target {target_event_id} does not exist"))?;
         let (target_order, restored_prompt_content) = match &self.events[selected_order] {
             Event::UserPrompt(prompt) => (selected_order, Some(prompt.content.clone())),
+            Event::SessionPrompt(_) => (selected_order, None),
             Event::ContextCleared(_) | Event::SystemStaticPromptChange(_) => (selected_order, None),
             Event::CompactStateUpdate(update) if update.state == CompactState::Completed => {
                 let Some(Event::ToolCall(call)) = self.get(update.tool_call_id) else {
@@ -3962,7 +4042,7 @@ impl EventDataBase {
             }
             _ => {
                 return Err(format!(
-                    "rewind target {target_event_id} is not a user prompt, context clear, system static prompt change, or completed Compact"
+                    "rewind target {target_event_id} is not a conversation prompt, context clear, system static prompt change, or completed Compact"
                 )
                 .into());
             }
@@ -3978,11 +4058,18 @@ impl EventDataBase {
     pub fn delete_user_turn(&mut self, prompt_id: EventId) -> Result<EdbMutation> {
         let start = self
             .order_of(prompt_id)
-            .filter(|order| matches!(self.events[*order], Event::UserPrompt(_)))
-            .ok_or_else(|| format!("delete-turn target {prompt_id} is not a user prompt"))?;
+            .filter(|order| {
+                matches!(
+                    self.events[*order],
+                    Event::UserPrompt(_) | Event::SessionPrompt(_)
+                )
+            })
+            .ok_or_else(|| {
+                format!("delete-turn target {prompt_id} is not a conversation prompt")
+            })?;
         let next_prompt = self.events[start + 1..]
             .iter()
-            .position(|event| matches!(event, Event::UserPrompt(_)))
+            .position(|event| event.is_root_prompt())
             .map(|offset| start + 1 + offset);
         let search_end = next_prompt.unwrap_or(self.events.len());
         let completed = self.events[start + 1..search_end]
@@ -4892,6 +4979,15 @@ fn encode_event_body(event: &Event) -> Vec<u8> {
             raw.extend_from_slice(event.content.as_bytes());
             raw
         }
+        Event::SessionPrompt(event) => {
+            let mut raw = vec![32];
+            encode_varint(event.timestamp_ms, &mut raw);
+            raw.extend_from_slice(
+                &serde_json::to_vec(&(&event.source_session_id, &event.request_id, &event.content))
+                    .expect("session prompt serializes"),
+            );
+            raw
+        }
         Event::FollowUpPrompt(event) => {
             let mut raw = Vec::with_capacity(12 + event.content.len());
             raw.push(if event.images.is_empty() { 9 } else { 31 });
@@ -5523,6 +5619,7 @@ fn shift_event_ids(event: &mut Event) -> Result<()> {
         Event::UserPrompt(event) => shift_event_id(&mut event.id)?,
         Event::ManagerPrompt(event) => shift_event_id(&mut event.id)?,
         Event::ParentAgentPrompt(event) => shift_event_id(&mut event.id)?,
+        Event::SessionPrompt(_) => return Err("EDB v40 cannot contain SessionPromptEvent".into()),
         Event::FollowUpPrompt(event) => {
             shift_event_id(&mut event.id)?;
             shift_event_id(&mut event.prompt_id)?;
@@ -5776,6 +5873,26 @@ fn decode_event_with_format(
             timestamp_ms,
             content: String::from_utf8(body.to_vec())?,
         })),
+        32 => {
+            let (source_session_id, request_id, content): (String, String, String) =
+                serde_json::from_slice(body)?;
+            if source_session_id.len() != 10
+                || !source_session_id.starts_with("s-")
+                || !source_session_id[2..]
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+                || request_id.is_empty()
+            {
+                return Err("invalid session prompt identity".into());
+            }
+            Ok(Event::SessionPrompt(SessionPromptEvent {
+                id,
+                timestamp_ms,
+                source_session_id,
+                request_id,
+                content,
+            }))
+        }
         9 => {
             let (prompt_id, consumed) = decode_varint(body)?;
             Ok(Event::FollowUpPrompt(FollowUpPromptEvent {
@@ -6809,7 +6926,10 @@ mod tests {
         assert!(migrated.events().iter().any(|event| {
             matches!(event, Event::UserPrompt(prompt) if prompt.content == "preserve v39")
         }));
-        assert_eq!(fs::read(&path).unwrap()[4], 42);
+        assert_eq!(
+            fs::read(&path).unwrap()[4],
+            crate::edb_migration::CURRENT_FILE_VERSION as u8
+        );
         drop(migrated);
         fs::remove_dir_all(directory).unwrap();
     }
@@ -6915,7 +7035,10 @@ mod tests {
             migrated.get(6),
             Some(Event::TerminalSessionState(event)) if event.session_id == "pty-3"
         ));
-        assert_eq!(fs::read(&path).unwrap()[4], 42);
+        assert_eq!(
+            fs::read(&path).unwrap()[4],
+            crate::edb_migration::CURRENT_FILE_VERSION as u8
+        );
         let migrated_id = migrated.edb_id().unwrap().to_owned();
         let migrated_bytes = fs::read(&path).unwrap();
         drop(migrated);
@@ -8513,7 +8636,10 @@ mod tests {
                     |update| update.kind == CompactKind::WorkerSingleTurn && update.stage.is_none()
                 )
         );
-        assert_eq!(fs::read(&path).unwrap()[4], 42);
+        assert_eq!(
+            fs::read(&path).unwrap()[4],
+            crate::edb_migration::CURRENT_FILE_VERSION as u8
+        );
         drop(migrated);
         fs::remove_dir_all(directory).unwrap();
     }
@@ -8573,7 +8699,10 @@ mod tests {
                 Some(Event::CompactStateUpdate(update))
                     if update.kind == expected && update.total_stages == 6
             ));
-            assert_eq!(fs::read(&path).unwrap()[4], 42);
+            assert_eq!(
+                fs::read(&path).unwrap()[4],
+                crate::edb_migration::CURRENT_FILE_VERSION as u8
+            );
             drop(migrated);
             fs::remove_dir_all(directory).unwrap();
         }
@@ -8610,7 +8739,10 @@ mod tests {
             migrated.get(compact + 1),
             Some(Event::CompactStateUpdate(update)) if update.total_stages == 6
         ));
-        assert_eq!(fs::read(&path).unwrap()[4], 42);
+        assert_eq!(
+            fs::read(&path).unwrap()[4],
+            crate::edb_migration::CURRENT_FILE_VERSION as u8
+        );
         drop(migrated);
         fs::remove_dir_all(directory).unwrap();
     }
@@ -8934,5 +9066,39 @@ mod tests {
         ));
         drop(reopened);
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn session_prompt_roundtrips_full_content_and_distinct_source_identity() {
+        let path = temporary_path("session-prompt-roundtrip");
+        let content = "a long agent question 中文🌿\n".repeat(300);
+        let (id, identity, hash) = {
+            let mut edb = EventDataBase::open(&path).unwrap();
+            let id = edb
+                .append_session_prompt("s-a1b2c3d4".into(), "request-1".into(), content.clone())
+                .unwrap();
+            let event = edb.get(id).unwrap();
+            assert!(event.is_root_prompt());
+            assert_eq!(event.kind(), EventKind::SessionPrompt);
+            assert_eq!(event.root_prompt_content(), Some(content.as_str()));
+            (id, edb.edb_id().unwrap().to_owned(), event.getHash())
+        };
+        let reopened = EventDataBase::open(&path).unwrap();
+        assert_eq!(reopened.edb_id().unwrap(), identity);
+        let Some(Event::SessionPrompt(prompt)) = reopened.get(id) else {
+            panic!("session input identity lost")
+        };
+        assert_eq!(prompt.source_session_id, "s-a1b2c3d4");
+        assert_eq!(prompt.request_id, "request-1");
+        assert_eq!(prompt.content, content);
+        assert_eq!(prompt.getHash(), hash);
+        let mut changed = prompt.clone();
+        changed.source_session_id = "s-a1b2c3d5".into();
+        assert_ne!(changed.getHash(), hash);
+        changed = prompt.clone();
+        changed.request_id = "request-2".into();
+        assert_ne!(changed.getHash(), hash);
+        drop(reopened);
+        fs::remove_file(path).unwrap();
     }
 }

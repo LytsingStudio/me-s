@@ -80,6 +80,7 @@ fn spawn_managed(
         port,
         token: "ab".repeat(32),
         instance_nonce: "cd".repeat(16),
+        session_parent: None,
     };
     let mut command = Command::new(env!("CARGO_BIN_EXE_me-s"));
     command

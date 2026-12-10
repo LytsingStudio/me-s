@@ -45,6 +45,10 @@ pub fn run(workspace_root: &Path) -> Result<()> {
         global.models,
         &global.default_model,
     )?;
+    let handle = workspace.handle();
+    if let Some(parent) = launch.session_parent {
+        handle.attach_session_parent(parent)?;
+    }
     let (backend, commands) = workspace_ui_ports(workspace);
     let server = webui::start_managed(
         backend,
@@ -55,6 +59,7 @@ pub fn run(workspace_root: &Path) -> Result<()> {
             instance_nonce: launch.instance_nonce,
             workspace_path: canonical_workspace.to_string_lossy().into_owned(),
             terminate: Arc::clone(&termination),
+            workspace: Some(handle),
         },
     )?;
 

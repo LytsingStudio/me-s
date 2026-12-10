@@ -246,6 +246,7 @@ const elements = {
   statusLiveTokens: $("#status-live-tokens"),
   statusContext: $("#status-context"),
   statusContextTrigger: $("#status-context-trigger"),
+  statusSessionId: $("#status-session-id"),
   apiSpinner: $("#api-spinner"),
   modalBackdrop: $("#modal-backdrop"),
   modalTitle: $("#modal-title"),
@@ -3187,9 +3188,9 @@ function messageDomKey(message, index) {
 
 function renderMessageHtml(message, afterTool, followsTool = false) {
   if (!messageIsVisible(message)) return `<div class="message-block projection-hidden hidden" aria-hidden="true"></div>`;
-  if (message.kind === "user") return `<div class="message-block user"><div class="user-message-bubble"><div class="user-message-content">${escapeHtml(message.content)}</div><button class="user-message-actions" type="button" aria-label="消息操作" aria-haspopup="menu" aria-expanded="false">···</button></div>${promptImageGalleryHtml(message)}</div>`;
+  if (message.kind === "user") return `<div class="message-block user${message.sourceSessionId ? " agent-prompt" : ""}"><div class="user-message-bubble"><div class="user-message-content">${message.sourceSessionId ? `<span class="agent-prompt-source">来自会话 ${escapeHtml(message.sourceSessionId)}</span>` : ""}${escapeHtml(message.content)}</div><button class="user-message-actions" type="button" aria-label="消息操作" aria-haspopup="menu" aria-expanded="false">···</button></div>${promptImageGalleryHtml(message)}</div>`;
   if (message.kind === "assistant") return `<div class="message-block assistant ${afterTool ? "after-tool" : ""}"><span class="block-marker">●</span><div class="markdown">${renderMarkdown(message.content.trim())}</div></div>`;
-  if (message.kind === "turn-toolbar") return `<div class="message-block turn-toolbar" aria-label="本轮用时"><span>▶ 用时 ${formatTurnElapsed(message.durationMs)} · ${formatTurnTokens(message.tokenCount)} · ${formatTurnCompletedAt(message.timestamp)}</span><div class="turn-actions"><button class="clone-turn" type="button">克隆</button><button class="regenerate-turn" type="button">重新生成</button></div></div>`;
+  if (message.kind === "turn-toolbar") return `<div class="message-block turn-toolbar" aria-label="本轮用时"><span>▶ ${message.targetSessionId ? `回复给会话 ${escapeHtml(message.targetSessionId)} · ` : ""}用时 ${formatTurnElapsed(message.durationMs)} · ${formatTurnTokens(message.tokenCount)} · ${formatTurnCompletedAt(message.timestamp)}</span><div class="turn-actions"><button class="clone-turn" type="button">克隆</button>${message.targetSessionId ? "" : `<button class="regenerate-turn" type="button">重新生成</button>`}</div></div>`;
   if (message.kind === "tool") return renderToolCard(message.tool, followsTool);
   if (message.kind === "worker-activity") return renderWorkerActivity(message.tool);
   const className = message.kind === "session" ? "session" : "notice";
@@ -3210,10 +3211,10 @@ function bindTurnToolbar(node, message) {
   const cloneButton = node.querySelector(".clone-turn");
   const regenerateButton = node.querySelector(".regenerate-turn");
   cloneButton.disabled = readOnly;
-  regenerateButton.disabled = readOnly;
+  if (regenerateButton) regenerateButton.disabled = readOnly;
   if (readOnly) {
     cloneButton.title = "只读会话";
-    regenerateButton.title = "只读会话";
+    if (regenerateButton) regenerateButton.title = "只读会话";
     return;
   }
   cloneButton.addEventListener("click", () => {
@@ -3237,7 +3238,7 @@ function bindTurnToolbar(node, message) {
       },
     );
   });
-  regenerateButton.addEventListener("click", () => {
+  regenerateButton?.addEventListener("click", () => {
     openConfirm(
       "重新生成这条回复？",
       "这条回复及其后的内容将被永久移除，并从对应的用户消息重新生成。",
@@ -3873,6 +3874,15 @@ function renderComposer() {
   renderPromptImages(sending, readOnly);
 }
 
+function confirmSessionIdCopy() {
+  const sessionId = agentMeta()?.session_id;
+  if (!sessionId) return;
+  openConfirm("复制会话 ID", `是否复制会话 ID“${sessionId}”？`, "复制", async () => {
+    await copyTextToClipboard(sessionId);
+    toast("已复制");
+  });
+}
+
 function renderStatus() {
   const projection = currentProjection();
   const model = state.snapshot.models.find((model) => model.name === projection.model);
@@ -3884,6 +3894,8 @@ function renderStatus() {
   elements.statusModelTrigger.disabled = !canChange;
   elements.statusEffortTrigger.disabled = !canChange || !model?.reasoning_efforts?.length;
   elements.statusContextTrigger.disabled = !agentMeta();
+  elements.statusSessionId.textContent = agentMeta()?.session_id || "—";
+  elements.statusSessionId.disabled = !agentMeta()?.session_id;
   elements.statusContext.textContent = `${formatTokens(projection.apiUsage?.total_tokens)}/${formatLimit(model?.context_window)}`;
   const active = apiSpinnerIsActive();
   setApiSpinner(active ? API_SPINNER_FRAMES[state.apiAnimationTick % API_SPINNER_FRAMES.length] : "");
@@ -5632,6 +5644,7 @@ elements.scrollToBottom.addEventListener("click", scrollTranscriptToBottomAfterL
 elements.statusModelTrigger.addEventListener("click", openModelDrawer);
 elements.statusEffortTrigger.addEventListener("click", openEffortDrawer);
 elements.statusContextTrigger.addEventListener("click", openContextDrawer);
+elements.statusSessionId.addEventListener("click", confirmSessionIdCopy);
 $("#add-prompt-images").addEventListener("click", () => $("#prompt-image-files").click());
 $("#prompt-image-files").addEventListener("change", (event) => { addPromptImages([...event.target.files]); event.target.value = ""; });
 elements.input.addEventListener("paste", (event) => {

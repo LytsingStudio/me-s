@@ -38,8 +38,8 @@ describe("shared WebUI tool presenters", () => {
   });
 
   test("explicitly covers every first-party and historical compatibility tool", () => {
-    expect(presenters.KNOWN_TOOLS).toHaveLength(71);
-    expect(new Set(presenters.KNOWN_TOOLS).size).toBe(71);
+    expect(presenters.KNOWN_TOOLS).toHaveLength(75);
+    expect(new Set(presenters.KNOWN_TOOLS).size).toBe(75);
     expect(presenters.names().sort()).toEqual([...presenters.KNOWN_TOOLS].sort());
     for (const name of presenters.KNOWN_TOOLS) expect(presenters.has(name)).toBe(true);
   });
