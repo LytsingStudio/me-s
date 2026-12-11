@@ -414,6 +414,7 @@ fn peer_service(
     fixture: &Fixture,
     model_server: &tiny_http::Server,
     gateway: bool,
+    source_kind: &str,
 ) -> (Service, String, String, String, PathBuf) {
     let (root, home, peer) = (
         fixture.0.join("root"),
@@ -421,7 +422,7 @@ fn peer_service(
         fixture.0.join("peer"),
     );
     configure(&home, format!("http://{}/v1", model_server.server_addr()));
-    initialize(&root, "main-agent");
+    initialize(&root, source_kind);
     if gateway {
         initialize(&peer, "main-agent");
     }
@@ -461,7 +462,7 @@ fn session_final_after_source_cancellation_is_stored_without_delivery_or_target_
         let fixture = Fixture::new();
         let model_server = tiny_http::Server::http("127.0.0.1:0").unwrap();
         let (service, source_command, target, target_command, path) =
-            peer_service(&fixture, &model_server, gateway);
+            peer_service(&fixture, &model_server, gateway, "main-agent");
         let target_sid =
             me::session::session_id(EventDataBase::open(&path).unwrap().edb_id().unwrap());
         let (started_tx, started_rx) = mpsc::channel();
@@ -541,7 +542,7 @@ fn session_waits_through_api_retry_and_fails_after_final_target_error() {
             let fixture = Fixture::new();
             let model_server = tiny_http::Server::http("127.0.0.1:0").unwrap();
             let (service, command, target, target_command, path) =
-                peer_service(&fixture, &model_server, gateway);
+                peer_service(&fixture, &model_server, gateway, "main-agent");
             let target_sid =
                 me::session::session_id(EventDataBase::open(&path).unwrap().edb_id().unwrap());
             let server = thread::spawn(move || {
@@ -624,7 +625,7 @@ fn session_target_stop_and_gateway_workspace_close_fail_the_source_ask() {
             let fixture = Fixture::new();
             let model_server = tiny_http::Server::http("127.0.0.1:0").unwrap();
             let (service, command, target, target_command, path) =
-                peer_service(&fixture, &model_server, gateway);
+                peer_service(&fixture, &model_server, gateway, "main-agent");
             let target_sid =
                 me::session::session_id(EventDataBase::open(&path).unwrap().edb_id().unwrap());
             let (started_tx, started_rx) = mpsc::channel();
@@ -676,5 +677,414 @@ fn session_target_stop_and_gateway_workspace_close_fail_the_source_ask() {
             drop(source);
             drop(service);
         }
+    }
+}
+
+fn tools(request: tiny_http::Request, calls: &[(&str, &str, Value)]) {
+    respond(
+        request,
+        json!({"tool_calls":calls.iter().enumerate().map(|(index, (name, id, args))| {
+        json!({"index":index,"id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}})
+    }).collect::<Vec<_>>()}),
+    );
+}
+
+fn add_peer(service: &Service, command: &str, root: &Path) -> (String, PathBuf, String) {
+    let created = service.post(
+        command,
+        json!({"command":"add_agent","orchestrator":"main-agent"}),
+    );
+    assert_eq!(created["ok"], true, "{created}");
+    let id = created["receipt"]["agent_id"].as_str().unwrap().to_owned();
+    let path = root.join(".me/edb").join(format!("{id}.edb"));
+    let sid = me::session::session_id(EventDataBase::open(&path).unwrap().edb_id().unwrap());
+    (id, path, sid)
+}
+
+fn peer_input(value: &Value) -> &str {
+    value["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|message| message["content"].as_str())
+        .find(|text| text.starts_with("<agent_prompt "))
+        .expect("expected independent peer input")
+}
+
+fn assert_ordered_results(edb: &EventDataBase, count: usize) {
+    let calls = edb
+        .events()
+        .iter()
+        .filter_map(|event| match event {
+            Event::ToolCall(call) => Some(call.id),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let results = edb
+        .events()
+        .iter()
+        .filter_map(|event| match event {
+            Event::ToolCallResult(result) => Some(result.tool_call_id),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(calls.len(), count);
+    assert_eq!(
+        results, calls,
+        "each call must close exactly once in original order"
+    );
+    let kind = edb
+        .events()
+        .iter()
+        .find_map(|event| match event {
+            Event::AgentKindDef(definition) => Some(definition.orchestrator.as_str()),
+            _ => None,
+        })
+        .unwrap();
+    me::orchestrator::create(kind, None)
+        .unwrap()
+        .supports_edb(edb)
+        .unwrap();
+}
+
+#[test]
+fn session_consecutive_asks_start_together_wait_for_all_and_respect_non_ask_boundaries() {
+    for gateway in [false, true] {
+        for source_kind in ["main-agent", "manager-agent"] {
+            let fixture = Fixture::new();
+            let model_server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+            let (service, command, target, target_command, path) =
+                peer_service(&fixture, &model_server, gateway, source_kind);
+            let sid =
+                me::session::session_id(EventDataBase::open(&path).unwrap().edb_id().unwrap());
+            let peer_root = fixture.0.join(if gateway { "peer" } else { "root" });
+            let b = add_peer(&service, &target_command, &peer_root);
+            let c = add_peer(&service, &target_command, &peer_root);
+            let d = add_peer(&service, &target_command, &peer_root);
+            let answer_a = "parallel-complete-answer-🦀".repeat(20_000);
+            let expected_a = answer_a.clone();
+            let (sid_b, sid_c, sid_d) = (b.2.clone(), c.2.clone(), d.2.clone());
+            let server = thread::spawn(move || {
+                let (request, _) = receive(&model_server);
+                tools(
+                    request,
+                    &[
+                        (
+                            "Session_Ask",
+                            "ask-a",
+                            json!({"session_id":sid,"prompt":"task-A. Do not delegate any part to another session or Agent, including your own Worker."}),
+                        ),
+                        (
+                            "Session_Ask",
+                            "ask-b",
+                            json!({"session_id":sid_b,"prompt":"task-B. Do not delegate any part to another session or Agent, including your own Worker."}),
+                        ),
+                        (
+                            "Session_Ask",
+                            "ask-missing",
+                            json!({"session_id":"s-00000000","prompt":"Do not delegate this task."}),
+                        ),
+                        ("Session_GetInfo", "boundary", json!({"session_id":sid_c})),
+                        (
+                            "Session_Ask",
+                            "ask-c",
+                            json!({"session_id":sid_c,"prompt":"task-C. Do not delegate this task."}),
+                        ),
+                        (
+                            "Session_Ask",
+                            "ask-d",
+                            json!({"session_id":sid_d,"prompt":"task-D. Do not delegate this task."}),
+                        ),
+                    ],
+                );
+                // Neither target is answered until both requests arrive: serial Ask would time out here.
+                let (first, first_value) = receive(&model_server);
+                let (second, second_value) = receive(&model_server);
+                let (a, b) = if peer_input(&first_value).contains("task-A") {
+                    assert!(peer_input(&second_value).contains("task-B"));
+                    (first, second)
+                } else {
+                    assert!(peer_input(&first_value).contains("task-B"));
+                    assert!(peer_input(&second_value).contains("task-A"));
+                    (second, first)
+                };
+                respond(b, json!({"content":"answer-B"}));
+                assert!(
+                    model_server
+                        .recv_timeout(Duration::from_millis(700))
+                        .unwrap()
+                        .is_none(),
+                    "B and a failed item must not release the group while A is pending"
+                );
+                respond(a, json!({"content":expected_a}));
+                let (first, first_value) = receive(&model_server);
+                let (second, second_value) = receive(&model_server);
+                let (c, d) = if peer_input(&first_value).contains("task-C") {
+                    assert!(peer_input(&second_value).contains("task-D"));
+                    (first, second)
+                } else {
+                    assert!(peer_input(&first_value).contains("task-D"));
+                    assert!(peer_input(&second_value).contains("task-C"));
+                    (second, first)
+                };
+                respond(d, json!({"content":"answer-D"}));
+                assert!(
+                    model_server
+                        .recv_timeout(Duration::from_millis(400))
+                        .unwrap()
+                        .is_none()
+                );
+                respond(c, json!({"content":"answer-C"}));
+                let (request, value) = receive(&model_server);
+                for (id, sid, answer) in [
+                    ("ask-a", &sid, expected_a.as_str()),
+                    ("ask-b", &sid_b, "answer-B"),
+                    ("ask-c", &sid_c, "answer-C"),
+                    ("ask-d", &sid_d, "answer-D"),
+                ] {
+                    let result = tool_result(&value, id);
+                    assert_eq!(result["truncate"], false);
+                    assert_eq!(result["result"]["state"], "succeeded");
+                    assert_eq!(result["result"]["detail"]["session_id"], *sid);
+                    assert_eq!(result["result"]["detail"]["reply"], answer);
+                }
+                assert_eq!(
+                    tool_result(&value, "ask-missing")["result"]["state"],
+                    "failed"
+                );
+                assert_eq!(
+                    tool_result(&value, "boundary")["result"]["detail"]["state"],
+                    "idle"
+                );
+                let order = value["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|message| message["role"] == "tool")
+                    .map(|message| message["tool_call_id"].as_str().unwrap())
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    order,
+                    [
+                        "ask-a",
+                        "ask-b",
+                        "ask-missing",
+                        "boundary",
+                        "ask-c",
+                        "ask-d"
+                    ]
+                );
+                respond(request, json!({"content":"all parallel groups completed"}));
+            });
+            let sent = service.post(&command, json!({"command":"submit_user_prompt","agent_id":"main","content":"Run the authorized independent peer tasks without further delegation."}));
+            assert_eq!(sent["ok"], true, "{sent}");
+            let source_path = fixture.0.join("root/.me/edb/main.edb");
+            let source = wait_final(
+                &service,
+                &command,
+                "main",
+                &source_path,
+                "all parallel groups completed",
+            );
+            assert_ordered_results(&source, 6);
+            for (id, path, answer) in [
+                (&target, &path, answer_a.as_str()),
+                (&b.0, &b.1, "answer-B"),
+                (&c.0, &c.1, "answer-C"),
+                (&d.0, &d.1, "answer-D"),
+            ] {
+                let peer = wait_final(&service, &target_command, id, path, answer);
+                assert_eq!(
+                    peer.events()
+                        .iter()
+                        .filter(|event| matches!(event, Event::SessionPrompt(_)))
+                        .count(),
+                    1
+                );
+            }
+            server.join().unwrap();
+            drop(source);
+            drop(service);
+            let reopened = EventDataBase::open(&source_path).unwrap();
+            assert_ordered_results(&reopened, 6);
+        }
+    }
+}
+
+#[test]
+fn session_parallel_cancellation_closes_every_call_without_stopping_or_replaying_targets() {
+    for gateway in [false, true] {
+        let fixture = Fixture::new();
+        let model_server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let (service, command, target, target_command, path) =
+            peer_service(&fixture, &model_server, gateway, "main-agent");
+        let sid = me::session::session_id(EventDataBase::open(&path).unwrap().edb_id().unwrap());
+        let b = add_peer(
+            &service,
+            &target_command,
+            &fixture.0.join(if gateway { "peer" } else { "root" }),
+        );
+        let sid_b = b.2.clone();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let (request, _) = receive(&model_server);
+            tools(
+                request,
+                &[
+                    (
+                        "Session_Ask",
+                        "cancel-a",
+                        json!({"session_id":sid,"prompt":"finish-A. Do not delegate this task."}),
+                    ),
+                    (
+                        "Session_Ask",
+                        "cancel-b",
+                        json!({"session_id":sid_b,"prompt":"finish-B. Do not delegate this task."}),
+                    ),
+                    ("Session_Find", "not-run", json!({})),
+                ],
+            );
+            let (first, first_value) = receive(&model_server);
+            let (second, second_value) = receive(&model_server);
+            assert_ne!(peer_input(&first_value), peer_input(&second_value));
+            started_tx.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            for (request, value) in [(first, first_value), (second, second_value)] {
+                let answer = if peer_input(&value).contains("finish-A") {
+                    "orphan-A"
+                } else {
+                    "orphan-B"
+                };
+                respond(request, json!({"content":answer}));
+            }
+            assert!(
+                model_server
+                    .recv_timeout(Duration::from_secs(2))
+                    .unwrap()
+                    .is_none(),
+                "cancelled source must not request another model response"
+            );
+            model_server
+        });
+        service.post(&command, json!({"command":"submit_user_prompt","agent_id":"main","content":"Authorized independent peer tasks; do not delegate further."}));
+        started_rx.recv_timeout(Duration::from_secs(20)).unwrap();
+        let aborted = service.post(&command, json!({"command":"abort_turn","agent_id":"main"}));
+        assert_eq!(aborted["ok"], true, "{aborted}");
+        // Give the source time to observe cancellation while both target responses remain held.
+        thread::sleep(Duration::from_millis(600));
+        release_tx.send(()).unwrap();
+        wait_final(&service, &target_command, &target, &path, "orphan-A");
+        wait_final(&service, &target_command, &b.0, &b.1, "orphan-B");
+        let model_server = server.join().unwrap();
+        drop(service);
+        let source_path = fixture.0.join("root/.me/edb/main.edb");
+        let source = EventDataBase::open(&source_path).unwrap();
+        assert_ordered_results(&source, 3);
+        assert_eq!(
+            me::event::latest_agent_turn(source.events())
+                .unwrap()
+                .unwrap()
+                .state,
+            AgentTurnState::Interrupted
+        );
+        assert!(
+            source
+                .events()
+                .iter()
+                .filter_map(|event| match event {
+                    Event::ToolCallResult(result) => Some(result),
+                    _ => None,
+                })
+                .all(|result| result.state != me::event::ToolResultState::Succeeded)
+        );
+        drop(source);
+        let restarted = Service::start(&fixture.0.join("root"), &fixture.0.join("config"), gateway);
+        assert!(
+            model_server
+                .recv_timeout(Duration::from_millis(800))
+                .unwrap()
+                .is_none(),
+            "restart must not replay asks or orphan finals"
+        );
+        drop(restarted);
+        assert_ordered_results(&EventDataBase::open(&source_path).unwrap(), 3);
+    }
+}
+
+#[test]
+fn session_parallel_asks_to_the_same_target_accept_exactly_one_without_queueing() {
+    for gateway in [false, true] {
+        let fixture = Fixture::new();
+        let model_server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let (service, command, target, target_command, path) =
+            peer_service(&fixture, &model_server, gateway, "main-agent");
+        let sid = me::session::session_id(EventDataBase::open(&path).unwrap().edb_id().unwrap());
+        let server = thread::spawn(move || {
+            let (request, _) = receive(&model_server);
+            tools(
+                request,
+                &[
+                    (
+                        "Session_Ask",
+                        "same-a",
+                        json!({"session_id":sid,"prompt":"candidate-A. Do not delegate this task."}),
+                    ),
+                    (
+                        "Session_Ask",
+                        "same-b",
+                        json!({"session_id":sid,"prompt":"candidate-B. Do not delegate this task."}),
+                    ),
+                ],
+            );
+            let (target_request, value) = receive(&model_server);
+            let accepted_a = peer_input(&value).contains("candidate-A");
+            assert!(
+                model_server
+                    .recv_timeout(Duration::from_millis(700))
+                    .unwrap()
+                    .is_none(),
+                "busy target must not accept a second request or end the group early"
+            );
+            respond(target_request, json!({"content":"one accepted task"}));
+            let (request, value) = receive(&model_server);
+            for (id, accepted) in [("same-a", accepted_a), ("same-b", !accepted_a)] {
+                let result = tool_result(&value, id);
+                assert_eq!(
+                    result["result"]["state"],
+                    if accepted { "succeeded" } else { "failed" }
+                );
+                if accepted {
+                    assert_eq!(result["result"]["detail"]["reply"], "one accepted task");
+                } else {
+                    assert!(result.to_string().contains("busy"), "{result}");
+                }
+            }
+            respond(request, json!({"content":"busy outcome received"}));
+        });
+        service.post(&command, json!({"command":"submit_user_prompt","agent_id":"main","content":"Authorized busy-target test; do not delegate further."}));
+        let source = wait_final(
+            &service,
+            &command,
+            "main",
+            &fixture.0.join("root/.me/edb/main.edb"),
+            "busy outcome received",
+        );
+        let peer = wait_final(
+            &service,
+            &target_command,
+            &target,
+            &path,
+            "one accepted task",
+        );
+        server.join().unwrap();
+        assert_ordered_results(&source, 2);
+        assert_eq!(
+            peer.events()
+                .iter()
+                .filter(|event| matches!(event, Event::SessionPrompt(_)))
+                .count(),
+            1
+        );
     }
 }
