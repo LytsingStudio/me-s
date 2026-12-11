@@ -458,6 +458,13 @@ fn catalog_exposes_only_four_peer_tools_and_normal_final_answer_contract() {
         "Any non-Ask tool is a sequential boundary",
         "Tasks that depend on another task's result must be sent in a later batch",
         "prefer the same already-authorized Agent with relevant context",
+        "does not automatically receive your conversation, files you read, tool results",
+        "do not assume that context contains or remembers",
+        "state the concrete objective, purpose and relevant background",
+        "specify the authorized operations and targets, scope, constraints",
+        "expected deliverable and any required output format, verification or evidence",
+        "Even when reusing the same Agent, make each request self-contained",
+        "a detailed task description does not grant the recipient additional authority",
     ] {
         assert!(prompt.contains(rule), "missing Session boundary: {rule}");
     }
@@ -479,6 +486,12 @@ fn catalog_exposes_only_four_peer_tools_and_normal_final_answer_contract() {
                     .contains("Every request must explicitly tell the recipient not to delegate")
             );
             assert!(
+                tool.input_schema["properties"]["prompt"]["description"]
+                    .as_str()
+                    .unwrap()
+                    .contains("self-contained authorized request")
+            );
+            assert!(
                 tool.instructions
                     .contains("Repeat this prohibition in every Ask")
             );
@@ -489,12 +502,29 @@ fn catalog_exposes_only_four_peer_tools_and_normal_final_answer_contract() {
                 "check for conflicts involving shared files, resources or operations",
                 "Send dependent tasks in separate batches",
                 "prefer the same already-authorized Agent with relevant context",
+                "not your conversation or the facts and tool results you have seen",
+                "Make every request detailed and self-contained",
+                "Even when reusing the same Agent, restate the information needed",
             ] {
                 assert!(tool.instructions.contains(rule), "missing Ask rule: {rule}");
             }
             assert!(tool.examples.contains(
                 "Do not delegate any part of this task to another session or Agent, including your own Worker"
             ));
+            let input: Value =
+                serde_json::from_str(tool.examples.split_once("Input: ").unwrap().1).unwrap();
+            let task = input["prompt"].as_str().unwrap();
+            for detail in [
+                "host address and password",
+                "Connect stays disabled",
+                "Do not modify files or contact services",
+                "Return each issue with a brief explanation",
+            ] {
+                assert!(
+                    task.contains(detail),
+                    "example omitted task detail: {detail}"
+                );
+            }
         }
     }
 }

@@ -12249,6 +12249,10 @@ data: [DONE]
                 "no guaranteed target start or completion order",
                 "prefer the same already-authorized Agent with relevant context",
                 "Avoid switching an Agent between unrelated task categories",
+                "does not automatically receive your conversation, files you read, tool results",
+                "do not assume that context contains or remembers",
+                "Even when reusing the same Agent, make each request self-contained",
+                "a detailed task description does not grant the recipient additional authority",
             ] {
                 assert!(
                     system.contains(rule),
