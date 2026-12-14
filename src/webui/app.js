@@ -5253,7 +5253,6 @@ async function escapeAction() {
     if (turn?.state === "active") await sendCommand({ command: "abort_turn", agent_id: state.selectedAgent });
     else if (turn?.state === "aborting") toast("正在等待当前生成中止");
     else if (turn?.state === "aborted") await sendCommand({ command: "rewind_context", agent_id: state.selectedAgent, event_id: turn.promptId });
-    else { elements.input.value = ""; saveDraft(); autoSizeInput(true); }
   } catch (error) { toast(error.message, true); }
 }
 

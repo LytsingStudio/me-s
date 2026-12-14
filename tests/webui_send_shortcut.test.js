@@ -87,3 +87,63 @@ describe("WebUI port-local send shortcut preference", () => {
     expect(source.includes("Max-Age=31536000; Path=/; SameSite=Lax")).toBe(false);
   });
 });
+function loadEscapeRuntime(turn, options = {}) {
+  const source = readFileSync(join(import.meta.dir, "../src/webui/app.js"), "utf8");
+  const start = source.indexOf("async function escapeAction()");
+  const end = source.indexOf("\nfunction saveDraft()", start);
+  if (start < 0 || end < 0) throw new Error("could not isolate WebUI Escape action");
+  const input = { value: "保留草稿\n  indented text 🦀", selectionStart: 2, selectionEnd: 5 };
+  const state = { selectedAgent: options.noAgent ? null : "main", drafts: new Map([["main", input.value]]) };
+  const calls = [], messages = [], draftWrites = [];
+  const action = new Function("state", "agentMeta", "currentStore", "flushPendingRender",
+    "currentProjection", "sendCommand", "toast", "elements", "saveDraft", "autoSizeInput",
+    `${source.slice(start, end)} return escapeAction;`)(
+    state, () => ({ kind: options.readonly ? "sub-agent" : "interactive" }),
+    () => ({ pendingPromptSubmission: options.pending }), () => {},
+    () => ({ turnState: turn }), async (command) => calls.push(command),
+    (message) => messages.push(message), { input },
+    () => { draftWrites.push(input.value); state.drafts.set("main", input.value); },
+    () => draftWrites.push("resize"),
+  );
+  return { action, input, state, calls, messages, draftWrites };
+}
+
+describe("WebUI composer Escape", () => {
+  test("idle and completed turns retain the exact text, selection and synchronized draft", async () => {
+    for (const turn of [null, { state: "completed" }]) {
+      const runtime = loadEscapeRuntime(turn);
+      const before = { ...runtime.input };
+      await runtime.action();
+      expect(runtime.input).toEqual(before);
+      expect(runtime.state.drafts.get("main")).toBe(before.value);
+      expect(runtime.draftWrites).toEqual([]);
+      expect(runtime.calls).toEqual([]);
+      expect(runtime.messages).toEqual([]);
+    }
+  });
+
+  test("active abort, aborting notice and aborted rewind keep their existing behavior", async () => {
+    for (const turn of ["active", "aborting", "aborted"]) {
+      const runtime = loadEscapeRuntime({ state: turn, promptId: 42 });
+      const before = runtime.input.value;
+      await runtime.action();
+      expect(runtime.input.value).toBe(before);
+      expect(runtime.draftWrites).toEqual([]);
+      expect(runtime.calls).toEqual(turn === "active" ? [{ command: "abort_turn", agent_id: "main" }]
+        : turn === "aborted" ? [{ command: "rewind_context", agent_id: "main", event_id: 42 }] : []);
+      expect(runtime.messages.length).toBe(turn === "aborting" ? 1 : 0);
+    }
+  });
+
+  test("pending submission, readonly and unselected sessions never clear or submit", async () => {
+    for (const options of [{ pending: true }, { readonly: true }, { noAgent: true }]) {
+      const runtime = loadEscapeRuntime({ state: "active" }, options);
+      const before = runtime.input.value;
+      await runtime.action();
+      expect(runtime.input.value).toBe(before);
+      expect(runtime.state.drafts.get("main")).toBe(before);
+      expect(runtime.draftWrites).toEqual([]);
+      expect(runtime.calls).toEqual([]);
+    }
+  });
+});
