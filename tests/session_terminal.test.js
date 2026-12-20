@@ -17,6 +17,7 @@ function fakeRuntime(requests, readResponses = []) {
       this.rows = 24;
       this.output = [];
       this.unicode = { activeVersion: "6" };
+      this.modes = { applicationCursorKeysMode: false };
       terminals.push(this);
     }
     loadAddon(addon) { addon.terminal = this; addon.activate?.(this); }
@@ -87,16 +88,19 @@ function fakeRuntime(requests, readResponses = []) {
   };
 }
 
-function fakeControls(encodedBytes) {
-  const buttons = encodedBytes.map((encoded) => ({
-    dataset: { sessionTerminalByte: encoded },
+function fakeControls(encodedBytes, keys = []) {
+  const buttons = [
+    ...encodedBytes.map((encoded) => ({ sessionTerminalByte: encoded })),
+    ...keys.map((key) => ({ sessionTerminalKey: key })),
+  ].map((dataset) => ({
+    dataset,
     disabled: true,
-    closest(selector) { return selector === "[data-session-terminal-byte]" ? this : null; },
+    closest(selector) { return selector === "[data-session-terminal-byte], [data-session-terminal-key]" ? this : null; },
   }));
   const listeners = new Map();
   return {
     buttons,
-    querySelectorAll(selector) { return selector === "[data-session-terminal-byte]" ? buttons : []; },
+    querySelectorAll(selector) { return selector === "[data-session-terminal-byte], [data-session-terminal-key]" ? buttons : []; },
     contains(button) { return buttons.includes(button); },
     addEventListener(type, handler) { listeners.set(type, handler); },
     removeEventListener(type, handler) { if (listeners.get(type) === handler) listeners.delete(type); },
@@ -156,12 +160,14 @@ describe("SessionTerminal browser transport", () => {
     controller.dispose();
   });
 
-  test("sends every shortcut byte through the shared keyboard and resize operation chain", async () => {
-    const encoded = ["1b", "01", "1a", "18", "03", "16", "13", "04", "0f", "10", "11", "0d"];
-    const expected = encoded.map((value) => Number.parseInt(value, 16));
+  test("sends every shortcut through the shared keyboard and resize operation chain", async () => {
+    const encoded = ["1b", "01", "1a", "18", "03", "16", "13", "04", "0f", "10", "11", "09", "0d"];
+    const arrows = ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"];
+    const expected = [...encoded.map((value) => Number.parseInt(value, 16)),
+      ...new TextEncoder().encode("\x1b[A\x1b[B\x1b[D\x1b[C")];
     const requests = [];
     const runtime = fakeRuntime(requests);
-    const controls = fakeControls(encoded);
+    const controls = fakeControls(encoded, arrows);
     const container = {
       clientWidth: 800,
       clientHeight: 500,
@@ -201,6 +207,32 @@ describe("SessionTerminal browser transport", () => {
       .flatMap((request) => [...SessionTerminal.base64ToBytes(JSON.parse(request.options.body).data)]).length;
     expect(sentAfter).toBe(sentBefore);
     controller.dispose();
+  });
+
+  test("arrow shortcuts follow the terminal's current application cursor mode", async () => {
+    const requests = [];
+    const runtime = fakeRuntime(requests);
+    const controls = fakeControls([], ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"]);
+    const controller = SessionTerminal.create({
+      runtime, controls, request: runtime.request,
+      container: { clientWidth: 800, clientHeight: 500, appendChild() {} },
+    });
+    controller.attach({ agentId: "main" });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    for (const applicationMode of [false, true, false]) {
+      requests.length = 0;
+      runtime.terminals[0].modes.applicationCursorKeysMode = applicationMode;
+      for (const button of controls.buttons) controls.click(button);
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      const sent = requests.filter((request) => request.path.endsWith("/input"))
+        .flatMap((request) => [...SessionTerminal.base64ToBytes(JSON.parse(request.options.body).data)]);
+      const prefix = applicationMode ? "\x1bO" : "\x1b[";
+      expect(sent).toEqual([...new TextEncoder().encode(["A", "B", "D", "C"].map((key) => prefix + key).join(""))]);
+    }
+    controller.dispose();
+    controls.click(controls.buttons[0]);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(controls.buttons.every((button) => button.disabled)).toBe(true);
   });
 
   test("uses read/input/resize only and deactivation never terminates the host PTY", async () => {
@@ -373,11 +405,13 @@ describe("SessionTerminal browser transport", () => {
     const expected = [
       ["ESC", "1b"], ["^A", "01"], ["^Z", "1a"], ["^X", "18"],
       ["^C", "03"], ["^V", "16"], ["^S", "13"], ["^D", "04"],
-      ["^O", "0f"], ["^P", "10"], ["^Q", "11"], ["Enter", "0d"],
+      ["^O", "0f"], ["^P", "10"], ["^Q", "11"],
+      ["↑", "ArrowUp"], ["↓", "ArrowDown"], ["←", "ArrowLeft"], ["→", "ArrowRight"],
+      ["Tab", "09"], ["Enter", "0d"],
     ];
     for (const htmlPath of ["src/webui/index.html"]) {
       const html = read(htmlPath);
-      const controls = [...html.matchAll(/<button type="button" data-session-terminal-byte="([0-9a-f]{2})"[^>]*>([^<]+)<\/button>/g)]
+      const controls = [...html.matchAll(/<button type="button" data-session-terminal-(?:byte|key)="([^"]+)"[^>]*>([^<]+)<\/button>/g)]
         .map((match) => [match[2], match[1]]);
       expect(controls).toEqual(expected);
       expect(html).not.toContain("session-terminal-toolbar");

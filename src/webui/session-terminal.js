@@ -127,7 +127,7 @@
     let controlsClick = null;
 
     function controlButtons() {
-      return controls?.querySelectorAll?.("[data-session-terminal-byte]") || [];
+      return controls?.querySelectorAll?.("[data-session-terminal-byte], [data-session-terminal-key]") || [];
     }
 
     function updateControls() {
@@ -457,16 +457,24 @@
 
     if (controls) {
       controlsClick = (event) => {
-        const button = event.target.closest?.("[data-session-terminal-byte]");
+        const button = event.target.closest?.("[data-session-terminal-byte], [data-session-terminal-key]");
         if (!button || !controls.contains(button) || button.disabled) return;
-        const encoded = button.dataset.sessionTerminalByte;
-        if (!/^[0-9a-f]{2}$/i.test(encoded || "")) return;
         const session = active;
         if (!session || session.state !== "running") {
           updateControls();
           return;
         }
-        queueInput(session, new Uint8Array([Number.parseInt(encoded, 16)]));
+        const arrow = { ArrowUp: "A", ArrowDown: "B", ArrowLeft: "D", ArrowRight: "C" }[button.dataset.sessionTerminalKey];
+        let bytes;
+        if (arrow) {
+          const prefix = session.terminal.modes.applicationCursorKeysMode ? "\x1bO" : "\x1b[";
+          bytes = encoder.encode(prefix + arrow);
+        } else {
+          const encoded = button.dataset.sessionTerminalByte;
+          if (!/^[0-9a-f]{2}$/i.test(encoded || "")) return;
+          bytes = new Uint8Array([Number.parseInt(encoded, 16)]);
+        }
+        queueInput(session, bytes);
         session.terminal.focus();
       };
       controls.addEventListener("click", controlsClick);
