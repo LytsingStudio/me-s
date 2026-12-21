@@ -145,12 +145,14 @@ normalized_cargo_lock() {
 }
 
 normalized_package_json() {
-    awk '
-        /^[[:space:]]*"version"[[:space:]]*:/ {
-            sub(/"version"[[:space:]]*:[[:space:]]*"[^"]*"/, "\"version\": \"<product-version>\"")
-        }
-        { print }
-    ' "$1"
+    # Product version and licensing metadata do not change dependency inputs.
+    node - "$1" <<'NODE'
+const fs = require("node:fs");
+const metadata = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+metadata.version = "<product-version>";
+delete metadata.license;
+process.stdout.write(`${JSON.stringify(metadata, null, 2)}\n`);
+NODE
 }
 
 HOST_DEPENDENCY_FINGERPRINT="$(
