@@ -433,8 +433,15 @@ pub struct WorkMapProjection {
     records: BTreeMap<String, WorkMapRecord>,
 }
 
+#[cfg(test)]
+thread_local! {
+    static REPLAY_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl WorkMapProjection {
     pub fn from_events(events: &[Event]) -> Result<Self> {
+        #[cfg(test)]
+        REPLAY_COUNT.with(|count| count.set(count.get() + 1));
         let mut projection = Self::default();
         for event in events {
             match event {
@@ -673,7 +680,7 @@ pub fn execute(
     tool_call_id: EventId,
     edb: &mut EventDataBase,
 ) -> std::result::Result<Value, ToolboxExecutionError> {
-    let projection = WorkMapProjection::from_events(edb.events()).map_err(protocol_error)?;
+    let projection = edb.workmap_projection().map_err(protocol_error)?;
     match full_name {
         READ => {
             parse_arguments::<EmptyInput>(arguments)?;
@@ -906,14 +913,7 @@ fn start(
             &mut reserved,
         )));
     }
-    append_mutation(
-        edb,
-        projection,
-        tool_call_id,
-        WorkMapOperation::Started,
-        "",
-        records,
-    )
+    append_mutation(edb, tool_call_id, WorkMapOperation::Started, "", records)
 }
 
 fn update_plan_state(
@@ -1004,7 +1004,6 @@ fn update_plan_state(
 
     append_mutation(
         edb,
-        projection,
         tool_call_id,
         WorkMapOperation::PlanStateUpdated,
         &mutation_reason,
@@ -1034,7 +1033,6 @@ fn add_note(
     };
     append_mutation(
         edb,
-        projection,
         tool_call_id,
         WorkMapOperation::NoteAdded,
         "",
@@ -1078,7 +1076,6 @@ fn change_plan(
     validate_plan(&plan).map_err(invalid_arguments)?;
     append_mutation(
         edb,
-        projection,
         tool_call_id,
         WorkMapOperation::PlanChanged,
         &input.reason,
@@ -1149,14 +1146,7 @@ fn add_plan(
         projection,
         &mut reserved,
     )));
-    append_mutation(
-        edb,
-        projection,
-        tool_call_id,
-        WorkMapOperation::PlanAdded,
-        "",
-        records,
-    )
+    append_mutation(edb, tool_call_id, WorkMapOperation::PlanAdded, "", records)
 }
 
 fn close_objective(
@@ -1194,7 +1184,6 @@ fn close_objective(
     }
     append_mutation(
         edb,
-        projection,
         tool_call_id,
         WorkMapOperation::ObjectiveClosed,
         &input.reason,
@@ -1219,7 +1208,6 @@ fn add_memory(
     );
     append_mutation(
         edb,
-        projection,
         tool_call_id,
         WorkMapOperation::MemoryAdded,
         "",
@@ -1273,7 +1261,6 @@ fn invalidate_memory(
     }
     append_mutation(
         edb,
-        projection,
         tool_call_id,
         WorkMapOperation::MemoryInvalidated,
         &input.reason,
@@ -1283,7 +1270,6 @@ fn invalidate_memory(
 
 fn append_mutation(
     edb: &mut EventDataBase,
-    projection: &WorkMapProjection,
     tool_call_id: EventId,
     operation: WorkMapOperation,
     reason: &str,
@@ -1294,13 +1280,17 @@ fn append_mutation(
         reason: reason.into(),
         records,
     };
-    let (updated_projection, mutation) = edb
-        .append_workmap_mutation_with_projection(tool_call_id, mutation, projection)
+    let id = edb
+        .append_workmap_mutation(tool_call_id, mutation)
         .map_err(protocol_error)?;
+    let projection = edb.workmap_projection().map_err(protocol_error)?;
+    let Some(Event::WorkMapMutation(event)) = edb.get(id) else {
+        unreachable!("committed WorkMap mutation is present in the EDB")
+    };
     Ok(mutation_result(
-        &updated_projection,
+        &projection,
         operation,
-        &mutation.records,
+        &event.mutation.records,
     ))
 }
 
@@ -2478,6 +2468,20 @@ mod tests {
             serde_json::to_string(&output).unwrap(),
         )
         .unwrap();
+        let replay = WorkMapProjection::from_events(edb.events()).unwrap();
+        assert_eq!(
+            edb.workmap_projection().unwrap().snapshot(),
+            replay.snapshot()
+        );
+        let expected = match name {
+            READ => json!({
+                "memory": replay.active_memory_snapshot(),
+                "current": replay.current_snapshot(),
+            }),
+            READ_HISTORY => read_history(arguments, &replay).unwrap(),
+            _ => persisted_mutation_result(edb.events(), call).unwrap(),
+        };
+        assert_eq!(output, expected, "incremental result differs for {name}");
         output
     }
 
@@ -3205,6 +3209,234 @@ mod tests {
                 .objective
                 .title,
             "Right"
+        );
+    }
+
+    fn execute_without_replay(
+        edb: &mut EventDataBase,
+        prompt: EventId,
+        name: &str,
+        arguments: &str,
+    ) -> Value {
+        let replays = REPLAY_COUNT.get();
+        let call = call(edb, prompt, name, arguments);
+        let output = execute(name, arguments, call, edb).unwrap();
+        edb.append_tool_result(
+            call,
+            ToolResultState::Succeeded,
+            None,
+            serde_json::to_string(&output).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(REPLAY_COUNT.get(), replays, "{name} replayed history");
+        output
+    }
+
+    #[test]
+    fn initialized_workmap_tools_and_unrelated_events_never_replay_history() {
+        let mut edb = EventDataBase::new();
+        let prompt = edb.append_user_prompt("incremental").unwrap();
+        let initial = edb.workmap_projection().unwrap();
+        for _ in 0..2_000 {
+            edb.append_assist_response(prompt, "unrelated conversation content", true)
+                .unwrap();
+        }
+        assert!(std::sync::Arc::ptr_eq(
+            &initial,
+            &edb.workmap_projection().unwrap()
+        ));
+        execute_without_replay(&mut edb, prompt, READ, "{}");
+        let memory = execute_without_replay(
+            &mut edb,
+            prompt,
+            ADD_MEMORY,
+            r#"{"kind":"fact","basis":"verified","content":"A global fact"}"#,
+        );
+        let memory_id = memory["records"][0]["record"]["id"].as_str().unwrap();
+        let started = execute_without_replay(
+            &mut edb,
+            prompt,
+            START,
+            r#"{"objective":{"title":"Incremental"},"plans":[{"title":"First"},{"title":"Last"}]}"#,
+        );
+        let objective = started["current"]["objective"]["id"].as_str().unwrap();
+        let first = started["current"]["plans"][0]["plan"]["id"]
+            .as_str()
+            .unwrap();
+        execute_without_replay(
+            &mut edb,
+            prompt,
+            ADD_NOTE,
+            &format!(r#"{{"plan_id":"{first}","kind":"finding","content":"Incremental note"}}"#,),
+        );
+        execute_without_replay(
+            &mut edb,
+            prompt,
+            CHANGE_PLAN,
+            &format!(r#"{{"plan_id":"{first}","title":"Renamed","reason":"Clarified"}}"#,),
+        );
+        execute_without_replay(
+            &mut edb,
+            prompt,
+            ADD_PLAN,
+            &format!(r#"{{"after_plan_id":"{first}","plan":{{"title":"Inserted"}}}}"#,),
+        );
+        execute_without_replay(
+            &mut edb,
+            prompt,
+            UPDATE_PLAN_STATE,
+            &format!(
+                r#"{{"plan_id":"{first}","state":"completed","outcome":"Done","verification":"Checked"}}"#,
+            ),
+        );
+        execute_without_replay(
+            &mut edb,
+            prompt,
+            INVALIDATE_MEMORY,
+            &format!(
+                r#"{{"memory_id":"{memory_id}","reason":"Changed","replacement":{{"kind":"agreement","content":"A new global agreement"}}}}"#,
+            ),
+        );
+        execute_without_replay(
+            &mut edb,
+            prompt,
+            CLOSE_OBJECTIVE,
+            r#"{"state":"cancelled","reason":"No remaining work"}"#,
+        );
+        execute_without_replay(&mut edb, prompt, READ_HISTORY, "{}");
+        execute_without_replay(
+            &mut edb,
+            prompt,
+            READ_HISTORY,
+            &format!(r#"{{"objective_id":"{objective}"}}"#,),
+        );
+        let next_prompt = edb.append_user_prompt("pending reminder").unwrap();
+        let replays = REPLAY_COUNT.get();
+        let next = execute_without_replay(
+            &mut edb,
+            next_prompt,
+            START,
+            r#"{"objective":{"title":"Next"},"plans":[{"title":"Continue"}]}"#,
+        );
+        let reminder_prompt = edb.append_user_prompt("continue pending work").unwrap();
+        edb.append_workmap_pending_reminder(reminder_prompt)
+            .unwrap();
+        assert!(next["current"].is_object());
+        assert_eq!(REPLAY_COUNT.get(), replays);
+        execute_without_replay(&mut edb, prompt, READ, "{}");
+        assert_eq!(initial.snapshot(), WorkMapSnapshot::default());
+        assert_eq!(
+            edb.workmap_projection().unwrap().snapshot(),
+            WorkMapProjection::from_events(edb.events())
+                .unwrap()
+                .snapshot()
+        );
+    }
+
+    #[test]
+    fn clear_is_incremental_and_rewind_rebuilds_once_before_resuming_incremental_updates() {
+        let mut edb = EventDataBase::new();
+        let prompt = edb.append_user_prompt("before clear").unwrap();
+        start_three(&mut edb, prompt);
+        let before = edb.workmap_projection().unwrap();
+        let replays = REPLAY_COUNT.get();
+        let clear = edb.append_context_cleared().unwrap();
+        assert_eq!(
+            edb.workmap_projection().unwrap().snapshot(),
+            WorkMapSnapshot::default()
+        );
+        assert_eq!(REPLAY_COUNT.get(), replays);
+        edb.rewind_to_event(clear).unwrap();
+        assert_eq!(
+            edb.workmap_projection().unwrap().snapshot(),
+            before.snapshot()
+        );
+        assert_eq!(REPLAY_COUNT.get(), replays + 1);
+        execute_without_replay(&mut edb, prompt, READ, "{}");
+        execute_without_replay(
+            &mut edb,
+            prompt,
+            ADD_MEMORY,
+            r#"{"kind":"agreement","content":"After rewind"}"#,
+        );
+        assert_eq!(
+            edb.workmap_projection().unwrap().snapshot(),
+            WorkMapProjection::from_events(edb.events())
+                .unwrap()
+                .snapshot()
+        );
+    }
+
+    #[test]
+    fn invalid_tool_input_preserves_the_published_workmap() {
+        let mut edb = EventDataBase::new();
+        let prompt = edb.append_user_prompt("invalid input").unwrap();
+        start_three(&mut edb, prompt);
+        let before = edb.workmap_projection().unwrap();
+        let replays = REPLAY_COUNT.get();
+        let arguments = r#"{"objective":{"title":"Duplicate"},"plans":[{"title":"Rejected"}]}"#;
+        let call = call(&mut edb, prompt, START, arguments);
+        let len = edb.len();
+        assert!(execute(START, arguments, call, &mut edb).is_err());
+        assert_eq!(edb.len(), len);
+        assert!(std::sync::Arc::ptr_eq(
+            &before,
+            &edb.workmap_projection().unwrap()
+        ));
+        assert_eq!(REPLAY_COUNT.get(), replays);
+    }
+
+    #[test]
+    fn long_workmap_history_reads_reuse_the_projection() {
+        let mut edb = EventDataBase::new();
+        let prompt = edb.append_user_prompt("long history").unwrap();
+        edb.workmap_projection().unwrap();
+        for _ in 0..150 {
+            let started = execute_without_replay(
+                &mut edb,
+                prompt,
+                START,
+                r#"{"objective":{"title":"Historical objective"},"plans":[{"title":"Historical plan"}]}"#,
+            );
+            let plan = started["current"]["plans"][0]["plan"]["id"]
+                .as_str()
+                .unwrap();
+            execute_without_replay(
+                &mut edb,
+                prompt,
+                ADD_NOTE,
+                &format!(r#"{{"plan_id":"{plan}","kind":"finding","content":"Historical note"}}"#),
+            );
+            execute_without_replay(
+                &mut edb,
+                prompt,
+                UPDATE_PLAN_STATE,
+                &format!(
+                    r#"{{"plan_id":"{plan}","state":"completed","outcome":"Done","verification":"Checked"}}"#
+                ),
+            );
+        }
+        let started = std::time::Instant::now();
+        let replay = WorkMapProjection::from_events(edb.events()).unwrap();
+        let expected = json!({
+            "memory": replay.active_memory_snapshot(),
+            "current": replay.current_snapshot(),
+        });
+        let replay_time = started.elapsed();
+        assert_eq!(
+            replay.snapshot(),
+            edb.workmap_projection().unwrap().snapshot()
+        );
+        let started = std::time::Instant::now();
+        for _ in 0..100 {
+            let result = execute_without_replay(&mut edb, prompt, READ, "{}");
+            assert_eq!(result, expected);
+        }
+        eprintln!(
+            "WorkMap history check: {} events, 150 closed objectives; full replay+Read {:?}; 100 incremental Reads {:?}; zero replays during tools",
+            edb.len(),
+            replay_time,
+            started.elapsed()
         );
     }
 }

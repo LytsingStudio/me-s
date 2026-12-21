@@ -4,7 +4,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -2749,6 +2749,7 @@ impl EventBase for Event {
 
 pub struct EventDataBase {
     events: Vec<Event>,
+    workmap: OnceLock<std::result::Result<Arc<WorkMapProjection>, String>>,
     file: Option<File>,
     path: Option<PathBuf>,
     persisted_size_bytes: u64,
@@ -2771,6 +2772,7 @@ impl EventDataBase {
         .expect("OS randomness must be available for an in-memory EDB");
         Self {
             events: vec![identity],
+            workmap: OnceLock::new(),
             file: None,
             path: None,
             persisted_size_bytes: 0,
@@ -2820,6 +2822,7 @@ impl EventDataBase {
         let next_event_id = persisted_next_event_id.max(next_after_events);
         let mut edb = Self {
             events,
+            workmap: OnceLock::new(),
             file: Some(file),
             path: Some(path.to_owned()),
             persisted_size_bytes: u64::try_from(valid_len)?,
@@ -2899,6 +2902,7 @@ impl EventDataBase {
             0
         };
         self.events = events;
+        self.workmap.take();
         self.persisted_size_bytes = persisted_size_bytes;
         self.next_event_id = next_event_id;
         Ok(())
@@ -3133,10 +3137,7 @@ impl EventDataBase {
                 "WorkMapPendingReminderEvent must immediately follow its UserPromptEvent".into(),
             );
         }
-        if WorkMapProjection::from_events(&self.events)?
-            .current_snapshot()
-            .is_none()
-        {
+        if self.workmap_projection()?.current_snapshot().is_none() {
             return Err("WorkMapPendingReminderEvent requires unfinished WorkMap work".into());
         }
         let id = self.next_event_id;
@@ -3576,28 +3577,8 @@ impl EventDataBase {
     pub fn append_workmap_mutation(
         &mut self,
         tool_call_id: EventId,
-        mutation: WorkMapMutation,
-    ) -> Result<EventId> {
-        self.append_workmap_mutation_inner(tool_call_id, mutation, None)
-            .map(|(id, _, _)| id)
-    }
-
-    pub(crate) fn append_workmap_mutation_with_projection(
-        &mut self,
-        tool_call_id: EventId,
-        mutation: WorkMapMutation,
-        projection: &WorkMapProjection,
-    ) -> Result<(WorkMapProjection, WorkMapMutation)> {
-        self.append_workmap_mutation_inner(tool_call_id, mutation, Some(projection))
-            .map(|(_, projection, mutation)| (projection, mutation))
-    }
-
-    fn append_workmap_mutation_inner(
-        &mut self,
-        tool_call_id: EventId,
         mut mutation: WorkMapMutation,
-        base_projection: Option<&WorkMapProjection>,
-    ) -> Result<(EventId, WorkMapProjection, WorkMapMutation)> {
+    ) -> Result<EventId> {
         let Some(Event::ToolCall(call)) = self.get(tool_call_id) else {
             return Err(format!(
                 "WorkMapMutationEvent references invalid tool call {tool_call_id}"
@@ -3648,14 +3629,8 @@ impl EventDataBase {
             tool_call_id,
             mutation,
         };
-        let mut projection = match base_projection {
-            Some(projection) => projection.clone(),
-            None => WorkMapProjection::from_events(&self.events)?,
-        };
-        projection.apply(&event)?;
-        let mutation = event.mutation.clone();
         self.append(Event::WorkMapMutation(event))?;
-        Ok((id, projection, mutation))
+        Ok(id)
     }
 
     pub fn append_terminal_session_created(
@@ -4199,6 +4174,17 @@ impl EventDataBase {
         &self.events
     }
 
+    pub(crate) fn workmap_projection(&self) -> Result<Arc<WorkMapProjection>> {
+        match self.workmap.get_or_init(|| {
+            WorkMapProjection::from_events(&self.events)
+                .map(Arc::new)
+                .map_err(|error| error.to_string())
+        }) {
+            Ok(projection) => Ok(Arc::clone(projection)),
+            Err(error) => Err(error.clone().into()),
+        }
+    }
+
     pub fn edb_id(&self) -> Result<&str> {
         edb_id(self.events())
     }
@@ -4259,6 +4245,19 @@ impl EventDataBase {
             .next_event_id
             .checked_add(1)
             .ok_or("EventId exhausted")?;
+        // Stage the new state before writing, but publish it only after the event commits.
+        let workmap = match &event {
+            Event::WorkMapMutation(event) => {
+                let mut projection = (*self.workmap_projection()?).clone();
+                projection.apply(event)?;
+                Some(Arc::new(projection))
+            }
+            // Cold or failed projections must still validate the history before the clear.
+            Event::ContextCleared(_) if matches!(self.workmap.get(), Some(Ok(_))) => {
+                Some(Arc::new(WorkMapProjection::default()))
+            }
+            _ => None,
+        };
         if self.file.is_none()
             && let Some(path) = &self.path
         {
@@ -4272,6 +4271,9 @@ impl EventDataBase {
         }
         self.events.push(event);
         self.next_event_id = next_event_id;
+        if let Some(projection) = workmap {
+            self.workmap = OnceLock::from(Ok(projection));
+        }
         Ok(())
     }
 
@@ -4285,6 +4287,7 @@ impl EventDataBase {
             0
         };
         self.events = events;
+        self.workmap.take();
         self.persisted_size_bytes = persisted_size_bytes;
         self.mutation_revision = self
             .mutation_revision
@@ -4308,6 +4311,7 @@ impl EventDataBase {
         match persist_replacement(path, &events, next_event_id, &mut edb.file) {
             Ok(size) => {
                 edb.events = events;
+                edb.workmap.take();
                 edb.persisted_size_bytes = size;
                 edb.next_event_id = next_event_id;
                 Ok(edb)
@@ -9100,5 +9104,255 @@ mod tests {
         assert_ne!(changed.getHash(), hash);
         drop(reopened);
         fs::remove_file(path).unwrap();
+    }
+
+    fn append_test_workmap(
+        edb: &mut EventDataBase,
+        prompt: EventId,
+        name: &str,
+        arguments: &str,
+    ) -> serde_json::Value {
+        let api = edb.append_api_requesting(prompt).unwrap();
+        let call = edb
+            .append_tool_call(api, prompt, format!("workmap-{api}"), name, arguments)
+            .unwrap();
+        edb.append_api_state(api, prompt, ApiState::Completed, "")
+            .unwrap();
+        let output = crate::workmap::execute(name, arguments, call, edb).unwrap();
+        edb.append_tool_result(
+            call,
+            ToolResultState::Succeeded,
+            None,
+            serde_json::to_string(&output).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            edb.workmap_projection().unwrap().snapshot(),
+            WorkMapProjection::from_events(edb.events())
+                .unwrap()
+                .snapshot()
+        );
+        output
+    }
+
+    #[test]
+    fn workmap_persistence_failure_does_not_publish_a_mutation_or_clear() {
+        let directory = temporary_path("workmap-commit-failure");
+        let path = directory.join("main.edb");
+        let mut edb = EventDataBase::open(&path).unwrap();
+        let prompt = edb.append_user_prompt("commit").unwrap();
+        let before = edb.workmap_projection().unwrap();
+        let arguments =
+            r#"{"kind":"agreement","content":"Commit only after persistence succeeds"}"#;
+        let api = edb.append_api_requesting(prompt).unwrap();
+        let call = edb
+            .append_tool_call(
+                api,
+                prompt,
+                "failed-commit",
+                crate::workmap::ADD_MEMORY,
+                arguments,
+            )
+            .unwrap();
+        edb.append_api_state(api, prompt, ApiState::Completed, "")
+            .unwrap();
+        edb.file = Some(OpenOptions::new().read(true).open(&path).unwrap());
+        let len = edb.len();
+        let next_id = edb.next_event_id();
+        let disk_len = fs::metadata(&path).unwrap().len();
+        assert!(
+            crate::workmap::execute(crate::workmap::ADD_MEMORY, arguments, call, &mut edb).is_err()
+        );
+        assert_eq!(edb.len(), len);
+        assert_eq!(edb.next_event_id(), next_id);
+        assert_eq!(fs::metadata(&path).unwrap().len(), disk_len);
+        assert!(Arc::ptr_eq(&before, &edb.workmap_projection().unwrap()));
+        edb.reopen_storage().unwrap();
+        crate::workmap::execute(crate::workmap::ADD_MEMORY, arguments, call, &mut edb).unwrap();
+        let committed = edb.workmap_projection().unwrap();
+        assert_eq!(committed.active_memory_snapshot().agreements.len(), 1);
+        edb.file = Some(OpenOptions::new().read(true).open(&path).unwrap());
+        let len = edb.len();
+        assert!(edb.append_context_cleared().is_err());
+        assert_eq!(edb.len(), len);
+        assert!(Arc::ptr_eq(&committed, &edb.workmap_projection().unwrap()));
+        drop(edb);
+        let reopened = EventDataBase::open(&path).unwrap();
+        assert_eq!(
+            reopened.workmap_projection().unwrap().snapshot(),
+            committed.snapshot()
+        );
+        drop(reopened);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn workmap_delete_regenerate_clone_and_reopen_use_the_surviving_history() {
+        let directory = temporary_path("workmap-history-replacement");
+        let path = directory.join("source.edb");
+        let clone_path = directory.join("clone.edb");
+        let mut edb = EventDataBase::open(&path).unwrap();
+        edb.append_agent_kind_def(AgentKind::Interactive, "main-agent", None, None)
+            .unwrap();
+        let first = edb.append_user_prompt("keep").unwrap();
+        edb.append_agent_turn(first, first, AgentTurnState::Started, "")
+            .unwrap();
+        append_test_workmap(
+            &mut edb,
+            first,
+            crate::workmap::ADD_MEMORY,
+            r#"{"kind":"agreement","content":"Keep this memory"}"#,
+        );
+        let first_final = edb
+            .append_agent_turn(first, first, AgentTurnState::Completed, "")
+            .unwrap();
+        let survivor = edb.workmap_projection().unwrap().snapshot();
+        let second = edb.append_user_prompt("delete").unwrap();
+        edb.append_agent_turn(second, second, AgentTurnState::Started, "")
+            .unwrap();
+        append_test_workmap(
+            &mut edb,
+            second,
+            crate::workmap::ADD_MEMORY,
+            r#"{"kind":"agreement","content":"Delete this memory"}"#,
+        );
+        edb.append_agent_turn(second, second, AgentTurnState::Completed, "")
+            .unwrap();
+        let old = edb.workmap_projection().unwrap();
+        let cloned = edb
+            .clone_through_final_answer(first_final, &clone_path, "Branch")
+            .unwrap();
+        assert!(cloned.workmap.get().is_none());
+        assert_ne!(cloned.edb_id().unwrap(), edb.edb_id().unwrap());
+        assert_eq!(cloned.workmap_projection().unwrap().snapshot(), survivor);
+        edb.delete_user_turn(second).unwrap();
+        assert!(edb.workmap.get().is_none());
+        assert_eq!(edb.workmap_projection().unwrap().snapshot(), survivor);
+        assert_eq!(old.active_memory_snapshot().agreements.len(), 2);
+        let third = edb.append_user_prompt("regenerate").unwrap();
+        edb.append_agent_turn(third, third, AgentTurnState::Started, "")
+            .unwrap();
+        append_test_workmap(
+            &mut edb,
+            third,
+            crate::workmap::ADD_MEMORY,
+            r#"{"kind":"agreement","content":"Regenerate this memory"}"#,
+        );
+        let third_final = edb
+            .append_agent_turn(third, third, AgentTurnState::Completed, "")
+            .unwrap();
+        edb.regenerate_from_final_answer(third_final).unwrap();
+        assert!(edb.workmap.get().is_none());
+        assert_eq!(edb.workmap_projection().unwrap().snapshot(), survivor);
+        assert_eq!(cloned.workmap_projection().unwrap().snapshot(), survivor);
+        drop(edb);
+        let mut reopened = EventDataBase::open(&path).unwrap();
+        assert!(reopened.workmap.get().is_none());
+        assert_eq!(reopened.workmap_projection().unwrap().snapshot(), survivor);
+        let cached = reopened.workmap_projection().unwrap();
+        assert!(Arc::ptr_eq(
+            &cached,
+            &reopened.workmap_projection().unwrap()
+        ));
+        assert!(!Arc::ptr_eq(&cached, &cloned.workmap_projection().unwrap()));
+        reopened.append_context_cleared().unwrap();
+        assert_eq!(
+            reopened.workmap_projection().unwrap().snapshot(),
+            Default::default()
+        );
+        drop(reopened);
+        let cold = EventDataBase::open(&path).unwrap();
+        assert_eq!(
+            cold.workmap_projection().unwrap().snapshot(),
+            Default::default()
+        );
+        drop(cold);
+        drop(cloned);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn workmap_invalid_surviving_history_keeps_replay_errors_until_history_is_replaced() {
+        let mut edb = EventDataBase::new();
+        let first = edb.append_user_prompt("create").unwrap();
+        let started = append_test_workmap(
+            &mut edb,
+            first,
+            crate::workmap::START,
+            r#"{"objective":{"title":"Temporary"},"plans":[{"title":"Temporary plan"}]}"#,
+        );
+        let plan = started["current"]["plans"][0]["plan"]["id"]
+            .as_str()
+            .unwrap();
+        let second = edb.append_user_prompt("dependent note").unwrap();
+        append_test_workmap(
+            &mut edb,
+            second,
+            crate::workmap::ADD_NOTE,
+            &format!(
+                r#"{{"plan_id":"{plan}","kind":"note","content":"Depends on removed history"}}"#
+            ),
+        );
+        edb.delete_user_turn(first).unwrap();
+        let expected = WorkMapProjection::from_events(edb.events())
+            .unwrap_err()
+            .to_string();
+        assert_eq!(edb.workmap_projection().unwrap_err().to_string(), expected);
+        edb.append_context_cleared().unwrap();
+        assert_eq!(
+            edb.workmap_projection().unwrap_err().to_string(),
+            WorkMapProjection::from_events(edb.events())
+                .unwrap_err()
+                .to_string()
+        );
+        edb.rewind_to_event(second).unwrap();
+        assert_eq!(
+            edb.workmap_projection().unwrap().snapshot(),
+            Default::default()
+        );
+    }
+
+    #[test]
+    fn workmap_startup_tail_repair_invalidates_an_already_initialized_projection() {
+        let directory = temporary_path("workmap-startup-recovery");
+        let path = directory.join("main.edb");
+        let mut edb = EventDataBase::open(&path).unwrap();
+        let prompt = edb.append_user_prompt("before damaged tool").unwrap();
+        append_test_workmap(
+            &mut edb,
+            prompt,
+            crate::workmap::ADD_MEMORY,
+            r#"{"kind":"agreement","content":"Surviving memory"}"#,
+        );
+        let survivor = edb.workmap_projection().unwrap().snapshot();
+        let api = edb.append_api_requesting(prompt).unwrap();
+        let bad = edb
+            .append_tool_call(api, prompt, "damaged", "File.Edit", "{")
+            .unwrap();
+        edb.append_api_state(api, prompt, ApiState::Completed, "")
+            .unwrap();
+        append_test_workmap(
+            &mut edb,
+            prompt,
+            crate::workmap::ADD_MEMORY,
+            r#"{"kind":"agreement","content":"Discarded tail memory"}"#,
+        );
+        assert_eq!(
+            edb.workmap_projection()
+                .unwrap()
+                .active_memory_snapshot()
+                .agreements
+                .len(),
+            2
+        );
+        edb.repair_invalid_tool_call_tail().unwrap();
+        assert!(edb.get(bad).is_none());
+        assert!(edb.workmap.get().is_none());
+        assert_eq!(edb.workmap_projection().unwrap().snapshot(), survivor);
+        drop(edb);
+        let reopened = EventDataBase::open(&path).unwrap();
+        assert_eq!(reopened.workmap_projection().unwrap().snapshot(), survivor);
+        drop(reopened);
+        fs::remove_dir_all(directory).unwrap();
     }
 }

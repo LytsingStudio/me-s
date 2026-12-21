@@ -1994,7 +1994,8 @@ impl Orchestrator for MainAgent {
         compact_states(edb)?;
         validate_agent_title_changes(edb)?;
         validate_clone_completed_events(edb)?;
-        WorkMapProjection::from_events(edb.events()).map_err(|error| error.to_string())?;
+        edb.workmap_projection()
+            .map_err(|error| error.to_string())?;
         validate_workmap_pending_reminders(edb)?;
         validate_follow_up_prompts(edb)?;
         validate_turn_aborts(edb)?;
@@ -2082,7 +2083,7 @@ impl MainAgent {
         context_window: u64,
         output_reservation: u64,
     ) -> Result<Option<String>> {
-        let active_memory = WorkMapProjection::from_events(edb.events())?.active_memory_snapshot();
+        let active_memory = edb.workmap_projection()?.active_memory_snapshot();
         let active_memory = serde_json::to_string_pretty(&active_memory)?;
         Ok(compact::workmap_advisory(
             used_tokens,
@@ -4351,10 +4352,8 @@ fn append_next_input_inner(
     let mut context_cleared = false;
     match input {
         OrchestratorInput::UserPrompt(content, images) => {
-            let has_pending_workmap = remind_pending_workmap
-                && WorkMapProjection::from_events(edb.events())?
-                    .current_snapshot()
-                    .is_some();
+            let has_pending_workmap =
+                remind_pending_workmap && edb.workmap_projection()?.current_snapshot().is_some();
             let prompt_id = edb.append_user_prompt_with_images(content, images)?;
             if has_pending_workmap {
                 edb.append_workmap_pending_reminder(prompt_id)?;
