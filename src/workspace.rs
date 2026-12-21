@@ -756,6 +756,10 @@ impl WorkspaceHandle {
         self.with_runtime(id, AgentRuntime::preview_active_terminal_sessions)
     }
 
+    pub(crate) fn has_running_terminal_tasks(&self, id: &AgentId) -> Result<bool> {
+        self.with_runtime(id, AgentRuntime::has_running_terminal_tasks)
+    }
+
     pub(crate) fn terminal_frame(
         &self,
         id: &AgentId,

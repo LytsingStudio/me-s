@@ -37,6 +37,7 @@ pub mod session;
 pub mod session_terminal;
 mod session_transport;
 pub mod terminal;
+mod terminal_process;
 pub mod termination;
 mod tool_result_truncation;
 pub mod toolbox;

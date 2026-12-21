@@ -173,6 +173,19 @@ impl SessionTerminalRegistry {
         Ok(false)
     }
 
+    pub fn has_running_tasks(&self, agent_id: &AgentId) -> Result<bool> {
+        let mut terminals = self
+            .terminals
+            .lock()
+            .map_err(|_| "SessionTerminal registry lock is poisoned")?;
+        if let Some(SessionTerminalSlot::Live(terminal)) = terminals.get_mut(agent_id) {
+            terminal.refresh_status()?;
+            return Ok(terminal.status.state == "running"
+                && crate::terminal_process::has_running_children(terminal.child.process_id())?);
+        }
+        Ok(false)
+    }
+
     pub fn terminate_for_deletion(&self, agent_id: &AgentId, confirmed: bool) -> Result<()> {
         let mut terminals = self
             .terminals
@@ -181,7 +194,9 @@ impl SessionTerminalRegistry {
         if let Some(SessionTerminalSlot::Live(terminal)) = terminals.get_mut(agent_id) {
             terminal.refresh_status()?;
             if terminal.status.state == "running" {
-                if !confirmed {
+                if !confirmed
+                    && crate::terminal_process::has_running_children(terminal.child.process_id())?
+                {
                     return Err("此会话中仍有终端正在运行，请确认终止终端后重试".into());
                 }
                 terminal.child.kill()?;
@@ -1208,22 +1223,37 @@ mod tests {
         let other = agent("keep");
         registry.reconcile(vec![id.clone(), other.clone()]).unwrap();
         assert!(registry.is_running(&id).unwrap());
-        assert!(registry.terminate_for_deletion(&id, false).is_err());
+        assert!(!registry.has_running_tasks(&id).unwrap());
+        registry
+            .input(&id, b"sleep 0.2; echo done > done\n")
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !registry.has_running_tasks(&id).unwrap() {
+            assert!(std::time::Instant::now() < deadline);
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+        while !directory.join("done").exists() || registry.has_running_tasks(&id).unwrap() {
+            assert!(std::time::Instant::now() < deadline);
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
         assert!(registry.is_running(&id).unwrap());
         let child_path = directory.join("child.pid");
         registry
             .input(&id, b"sleep 300 & echo $! > child.pid; wait\n")
             .unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !child_path.exists() {
+        let child: i32 = loop {
+            if let Ok(text) = std::fs::read_to_string(&child_path)
+                && let Ok(pid) = text.trim().parse()
+            {
+                break pid;
+            }
             assert!(std::time::Instant::now() < deadline);
             std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        let child: i32 = std::fs::read_to_string(child_path)
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
+        };
+        assert!(registry.has_running_tasks(&id).unwrap());
+        assert!(registry.terminate_for_deletion(&id, false).is_err());
+        assert!(registry.is_running(&id).unwrap());
         registry.terminate_for_deletion(&id, true).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         while unsafe { libc::kill(child, 0) } == 0 {
@@ -1242,6 +1272,11 @@ mod tests {
         assert!(!registry.input(&id, b"echo forbidden\n").unwrap().accepted);
         registry.reconcile(vec![other]).unwrap();
         assert!(registry.read(&id, None).unwrap().is_none());
+        assert!(!registry.has_running_tasks(&agent("keep")).unwrap());
+        registry
+            .terminate_for_deletion(&agent("keep"), false)
+            .unwrap();
+        assert!(!registry.is_running(&agent("keep")).unwrap());
         drop(registry);
         std::fs::remove_dir_all(directory).unwrap();
     }

@@ -381,4 +381,4 @@ SHA256SUMS
 
 ## License
 
-ME 使用 [MIT License](LICENSE)。
+ME 自有代码使用 [MITNC-1.0（MIT + NO CLAUDE）](LICENSE)，属于基于 MIT 的源码可用许可证，不属于 OSI 开源许可证。第三方组件保留各自的许可证。

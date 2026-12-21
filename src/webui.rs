@@ -1019,7 +1019,7 @@ fn operational_route(
                 StatusCode(200),
                 &json!({
                     "ok": true, "blocker": backend.deletion_blocker(&id, true)?,
-                    "running_terminals": session_terminals.is_running(&id)? || !backend.terminal_sessions(&id)?.is_empty(),
+                    "running_terminals": session_terminals.has_running_tasks(&id)? || backend.has_running_terminal_tasks(&id)?,
                 }),
             ))
         }
@@ -5026,30 +5026,27 @@ mod tests {
         };
         assert_eq!(read().status(), reqwest::StatusCode::OK);
 
-        let preflight: serde_json::Value = client
-            .get(format!("{address}/api/deletion-blocker/{created_id}"))
-            .send()
-            .unwrap()
-            .json()
-            .unwrap();
-        assert!(preflight["blocker"].is_null());
-        assert_eq!(preflight["running_terminals"], true);
-        let denied: serde_json::Value = client
-            .post(format!("{address}/api/command"))
-            .json(&json!({"command":"delete_agent","agent_id":created_id.as_str()}))
-            .send()
-            .unwrap()
-            .json()
-            .unwrap();
-        assert_eq!(denied["ok"], false);
-        assert!(created.edb_path.exists());
+        // A user's default shell can still be running profile commands after creation.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let preflight: serde_json::Value = client
+                .get(format!("{address}/api/deletion-blocker/{created_id}"))
+                .send()
+                .unwrap()
+                .json()
+                .unwrap();
+            assert!(preflight["blocker"].is_null());
+            if preflight["running_terminals"] == false {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "{preflight}");
+            thread::sleep(Duration::from_millis(25));
+        }
         let live: serde_json::Value = read().json().unwrap();
         assert_eq!(live["state"], "running");
         let deleted: serde_json::Value = client
             .post(format!("{address}/api/command"))
-            .json(
-                &json!({"command":"delete_agent","agent_id":created_id.as_str(),"terminate_terminals":true}),
-            )
+            .json(&json!({"command":"delete_agent","agent_id":created_id.as_str()}))
             .send()
             .unwrap()
             .json()

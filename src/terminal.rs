@@ -1310,11 +1310,30 @@ struct ObservedTerminal {
     order: EventId,
     created: TerminalCreated,
     output: Arc<SharedTerminalOutput>,
+    process_id: Option<u32>,
 }
 
 impl TerminalObserver {
     pub fn active_count(&self) -> Result<usize> {
         Ok(self.active_sessions()?.len())
+    }
+
+    pub fn has_running_tasks(&self) -> Result<bool> {
+        let observed = self
+            .sessions
+            .lock()
+            .map_err(|_| "terminal observer lock is poisoned")?
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        for session in observed {
+            if !session.output.activity()?.closed
+                && crate::terminal_process::has_running_children(session.process_id)?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     pub fn active_sessions(&self) -> Result<Vec<TerminalSessionPreview>> {
@@ -1366,6 +1385,7 @@ impl TerminalObserver {
         order: EventId,
         created: TerminalCreated,
         output: Arc<SharedTerminalOutput>,
+        process_id: Option<u32>,
     ) -> Result<()> {
         let mut sessions = self
             .sessions
@@ -1380,6 +1400,7 @@ impl TerminalObserver {
                 order,
                 created,
                 output,
+                process_id,
             },
         );
         Ok(())
@@ -1518,8 +1539,12 @@ impl TerminalManager {
             height: request.height,
             cwd: crate::host_path::public_host_path(&cwd),
         };
-        self.observer
-            .insert(tool_call_id, created.clone(), Arc::clone(&output))?;
+        self.observer.insert(
+            tool_call_id,
+            created.clone(),
+            Arc::clone(&output),
+            child.process_id(),
+        )?;
         self.sessions.insert(
             session_id.clone(),
             PtySession {
@@ -2905,6 +2930,7 @@ mod tests {
                         cwd: ".".into(),
                     },
                     output,
+                    None,
                 )
                 .unwrap();
         }
@@ -2925,6 +2951,60 @@ mod tests {
         observer.remove("pty-10");
         assert!(observer.frame("pty-10").unwrap().is_none());
         assert_eq!(observer.active_count().unwrap(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn real_pty_task_check_keeps_idle_sessions_visible() {
+        let _guard = real_pty_test_guard();
+        let workspace = temp_workspace("deletion-tasks");
+        fs::create_dir_all(&workspace).unwrap();
+        let mut manager = TerminalManager::new();
+        let observer = manager.observer();
+        let created = manager
+            .create(
+                &workspace,
+                77,
+                &CreateRequest {
+                    width: 80,
+                    height: 24,
+                    cwd: ".".into(),
+                    wait_ms: 500,
+                    max_wait_ms: 2_000,
+                    max_output_chars: 10_000,
+                },
+            )
+            .unwrap();
+        let id = created.created.session_id;
+        assert!(!observer.has_running_tasks().unwrap());
+        assert_eq!(observer.active_count().unwrap(), 1);
+        for command in ["sleep 0.3", "sleep 0.3 &"] {
+            let mut request = interact(&id, Some(command));
+            request.wait_ms = 10;
+            request.max_wait_ms = 20;
+            manager.interact(&request).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !observer.has_running_tasks().unwrap() {
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(5));
+            }
+            while observer.has_running_tasks().unwrap() {
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(observer.active_count().unwrap(), 1);
+            assert!(observer.frame(&id).unwrap().is_some());
+        }
+        manager
+            .kill(&KillRequest {
+                session_id: id,
+                grace_ms: 1_000,
+            })
+            .unwrap();
+        assert!(!observer.has_running_tasks().unwrap());
+        assert_eq!(observer.active_count().unwrap(), 0);
+        drop(manager);
+        fs::remove_dir_all(workspace).unwrap();
     }
 
     #[cfg(unix)]

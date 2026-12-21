@@ -54,6 +54,7 @@ mod camoufox_bridge;
 const DEFAULT_WEB_BROWSER_MACOS_WINDOW_CONTROL: &[u8] = camoufox_bridge::BYTES;
 const STDERR_HISTORY_LINES: usize = 32;
 const TERMINAL_OBSERVE_ACTIVE_SESSIONS: &str = "__activeSessions";
+const TERMINAL_OBSERVE_RUNNING_TASKS: &str = "__hasRunningTasks";
 const TERMINAL_OBSERVE_FRAME: &str = "__terminalFrame";
 const TERMINAL_OBSERVE_BACKEND: &str = "__terminalBackend";
 const WEB_BROWSER_OBSERVE_ACTIVE_PAGES: &str = "__activePages";
@@ -627,10 +628,13 @@ impl ToolboxObserver {
         }
     }
 
-    pub(crate) fn terminate_terminal_sessions(&self) -> Result<()> {
+    pub(crate) fn terminate_terminal_sessions(&self, confirmed: bool) -> Result<()> {
         let Some(terminal) = &self.terminal else {
             return Ok(());
         };
+        if !confirmed && self.has_running_terminal_tasks()? {
+            return Err("此会话中仍有终端正在运行，请确认终止终端后重试".into());
+        }
         for session in self.active_terminal_sessions()? {
             terminal
                 .internal_execute("Kill", json!({"session_id": session.session_id}))
@@ -652,6 +656,20 @@ impl ToolboxObserver {
             Err(ToolboxExecutionError::Interrupted(_)) => return Ok(Vec::new()),
             Err(error) => return Err(error.to_string().into()),
         };
+        Ok(serde_json::from_value(output)?)
+    }
+
+    pub fn has_running_terminal_tasks(&self) -> Result<bool> {
+        let Some(terminal) = &self.terminal else {
+            return Ok(false);
+        };
+        let output = terminal
+            .internal_execute_timeout(
+                TERMINAL_OBSERVE_RUNNING_TASKS,
+                json!({}),
+                TERMINAL_OBSERVER_TIMEOUT,
+            )
+            .map_err(|error| error.to_string())?;
         Ok(serde_json::from_value(output)?)
     }
 
@@ -1989,6 +2007,10 @@ fn handle_terminal_execute(
         TERMINAL_OBSERVE_ACTIVE_SESSIONS => observer
             .active_sessions()
             .and_then(|sessions| Ok(serde_json::to_value(sessions)?))
+            .map_err(worker_execution_error),
+        TERMINAL_OBSERVE_RUNNING_TASKS => observer
+            .has_running_tasks()
+            .map(Value::Bool)
             .map_err(worker_execution_error),
         TERMINAL_OBSERVE_FRAME => request
             .input

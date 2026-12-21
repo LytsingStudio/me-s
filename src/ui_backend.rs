@@ -221,6 +221,10 @@ pub trait UiBackend: Send + Sync {
 
     fn terminal_sessions(&self, agent_id: &AgentId) -> Result<Vec<TerminalSessionPreview>>;
 
+    fn has_running_terminal_tasks(&self, agent_id: &AgentId) -> Result<bool> {
+        Ok(!self.terminal_sessions(agent_id)?.is_empty())
+    }
+
     fn terminal_frame(&self, agent_id: &AgentId, session_id: &str)
     -> Result<Option<TerminalFrame>>;
 
@@ -503,6 +507,10 @@ impl UiBackend for WorkspaceUiBackend {
 
     fn terminal_sessions(&self, agent_id: &AgentId) -> Result<Vec<TerminalSessionPreview>> {
         self.handle.active_terminal_sessions(agent_id)
+    }
+
+    fn has_running_terminal_tasks(&self, agent_id: &AgentId) -> Result<bool> {
+        self.handle.has_running_terminal_tasks(agent_id)
     }
 
     fn terminal_frame(

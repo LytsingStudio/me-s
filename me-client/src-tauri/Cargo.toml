@@ -1,9 +1,9 @@
 [package]
 name = "me-client"
-version = "0.1.139"
+version = "0.1.140"
 description = "Native client for ME Gateway"
 authors = ["Lytsing Studio"]
-license = "MIT"
+license-file = "../../LICENSE"
 repository = "https://github.com/LytsingStudio/me-s"
 edition = "2024"
 rust-version = "1.85"

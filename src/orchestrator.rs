@@ -1087,6 +1087,13 @@ impl AgentRuntime {
             .unwrap_or_else(|| Ok(Vec::new()))
     }
 
+    pub fn has_running_terminal_tasks(&self) -> Result<bool> {
+        self.toolbox_observer
+            .as_ref()
+            .map(ToolboxObserver::has_running_terminal_tasks)
+            .unwrap_or(Ok(false))
+    }
+
     pub fn preview_terminal_frame(&self, session_id: &str) -> Result<Option<TerminalFrame>> {
         self.toolbox_observer
             .as_ref()
@@ -1121,7 +1128,7 @@ impl AgentRuntime {
         if !self.input_queue.is_empty()? {
             return Ok(Some("仍有待处理输入".into()));
         }
-        if !terminate_terminals && self.active_terminal_count()? > 0 {
+        if !terminate_terminals && self.has_running_terminal_tasks()? {
             return Ok(Some("此会话中仍有终端正在运行".into()));
         }
         Ok(None)
@@ -1138,9 +1145,8 @@ impl AgentRuntime {
         if self.deleting.swap(true, Ordering::AcqRel) {
             return Err(format!("Agent {} is already being deleted", self.id).into());
         }
-        if terminate_terminals
-            && let Some(observer) = &self.toolbox_observer
-            && let Err(error) = observer.terminate_terminal_sessions()
+        if let Some(observer) = &self.toolbox_observer
+            && let Err(error) = observer.terminate_terminal_sessions(force || terminate_terminals)
         {
             self.deleting.store(false, Ordering::Release);
             return Err(error);
@@ -16793,6 +16799,11 @@ for line in sys.stdin:
         output = "Deletion lifecycle fixture."
     elif command == "execute" and request["tool"] == "__activeSessions":
         output = [{"session_id":"pty-test","creation_order":1,"width":80,"height":24,"revision":1}] if live else []
+    elif command == "execute" and request["tool"] == "__hasRunningTasks":
+        output = live and not os.path.exists("idle")
+        if os.path.exists("busy-after-check") and not output:
+            os.remove("idle")
+            os.remove("busy-after-check")
     elif command == "execute" and request["tool"] == "Kill":
         if os.path.exists("deny-kill"):
             print(json.dumps({"id":request["id"],"type":"error","error":{"code":"fixture","message":"kill failed","retryable":False}}), flush=True)
@@ -16828,8 +16839,15 @@ for line in sys.stdin:
         assert!(path.exists());
         assert_eq!(runtime.active_terminal_count().unwrap(), 1);
         std::fs::remove_file(directory.join("deny-kill")).unwrap();
+        std::fs::write(directory.join("idle"), "idle").unwrap();
+        assert!(runtime.deletion_blocker(false).unwrap().is_none());
+        std::fs::write(directory.join("busy-after-check"), "race").unwrap();
+        assert!(runtime.request_edb_deletion(false, false).is_err());
+        assert!(path.exists());
+        assert!(runtime.deletion_blocker(false).unwrap().is_some());
+        std::fs::write(directory.join("idle"), "idle").unwrap();
         runtime
-            .request_edb_deletion(false, true)
+            .request_edb_deletion(false, false)
             .unwrap()
             .recv()
             .unwrap()

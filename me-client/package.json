@@ -1,7 +1,8 @@
 {
   "name": "me-client-frontend",
   "private": true,
-  "version": "0.1.139",
+  "version": "0.1.140",
+  "license": "SEE LICENSE IN ../LICENSE",
   "scripts": {
     "build": "bun run build-frontend.js"
   }
