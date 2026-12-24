@@ -23,39 +23,20 @@ const REVOKE_TOKEN_URL: &str = "https://auth.openai.com/oauth/revoke";
 const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 const REFRESH_WINDOW: Duration = Duration::from_secs(5 * 60);
 const DEVICE_AUTH_TIMEOUT: Duration = Duration::from_secs(15 * 60);
-const MODEL_SOURCE_URL: &str =
-    "https://developers.openai.com/api/docs/guides/latest-model?model=gpt-5.6-sol";
+const MODEL_SOURCE_URL: &str = "https://learn.chatgpt.com/docs/models";
 
-const BASE_MODEL_NAMES: [&str; 9] = [
-    "gpt-5.6-sol",
-    "gpt-5.6-terra",
-    "gpt-5.6-luna",
+const BASE_MODEL_NAMES: [&str; 8] = [
     "gpt-6-astra",
     "gpt-6-sol",
     "gpt-6.1-sol",
     "gpt-6-luna",
     "gpt-6.2-sol",
     "gpt-6.2-astra",
+    "gpt-6.1-terra",
+    "gpt-6.3-astra",
 ];
-const LEGACY_MODEL_NAMES: [&str; 7] = [
-    "gpt-5.6-sol",
-    "gpt-5.6-terra",
-    "gpt-5.6-luna",
-    "gpt-6-astra",
-    "gpt-6-sol",
-    "gpt-6.1-sol",
-    "gpt-6-luna",
-];
-pub const MODEL_NAMES: [&str; 27] = [
-    "gpt-5.6-sol-272k",
-    "gpt-5.6-sol-512k",
-    "gpt-5.6-sol-1000k",
-    "gpt-5.6-terra-272k",
-    "gpt-5.6-terra-512k",
-    "gpt-5.6-terra-1000k",
-    "gpt-5.6-luna-272k",
-    "gpt-5.6-luna-512k",
-    "gpt-5.6-luna-1000k",
+const LEGACY_MODEL_NAMES: [&str; 4] = ["gpt-6-astra", "gpt-6-sol", "gpt-6.1-sol", "gpt-6-luna"];
+pub const MODEL_NAMES: [&str; 24] = [
     "gpt-6-astra-272k",
     "gpt-6-astra-512k",
     "gpt-6-astra-1000k",
@@ -74,6 +55,26 @@ pub const MODEL_NAMES: [&str; 27] = [
     "gpt-6.2-astra-272k",
     "gpt-6.2-astra-512k",
     "gpt-6.2-astra-1000k",
+    "gpt-6.1-terra-272k",
+    "gpt-6.1-terra-512k",
+    "gpt-6.1-terra-1000k",
+    "gpt-6.3-astra-272k",
+    "gpt-6.3-astra-512k",
+    "gpt-6.3-astra-1000k",
+];
+const RETIRED_MODEL_NAMES: [&str; 12] = [
+    "gpt-5.6-sol",
+    "gpt-5.6-sol-272k",
+    "gpt-5.6-sol-512k",
+    "gpt-5.6-sol-1000k",
+    "gpt-5.6-terra",
+    "gpt-5.6-terra-272k",
+    "gpt-5.6-terra-512k",
+    "gpt-5.6-terra-1000k",
+    "gpt-5.6-luna",
+    "gpt-5.6-luna-272k",
+    "gpt-5.6-luna-512k",
+    "gpt-5.6-luna-1000k",
 ];
 
 pub fn is_legacy_model_name(name: &str) -> bool {
@@ -205,7 +206,8 @@ fn add_models_if_logged_in_at(global: &mut GlobalConfig, path: &Path) -> Result<
     global.models.retain(|model| {
         model.provider != ProviderType::CodexOauth
             || (!MODEL_NAMES.contains(&model.name.as_str())
-                && !LEGACY_MODEL_NAMES.contains(&model.name.as_str()))
+                && !LEGACY_MODEL_NAMES.contains(&model.name.as_str())
+                && !RETIRED_MODEL_NAMES.contains(&model.name.as_str()))
     });
     let existing_names = global
         .models
@@ -436,10 +438,7 @@ fn model_config(
     reserve_output_context: bool,
     credential_file: &Path,
 ) -> ModelConfig {
-    let reasoning_efforts = if matches!(
-        api_model,
-        "gpt-5.6-luna" | "gpt-6-sol" | "gpt-6.1-sol" | "gpt-6-luna"
-    ) {
+    let reasoning_efforts = if matches!(api_model, "gpt-6-sol" | "gpt-6.1-sol" | "gpt-6-luna") {
         ["unset", "low", "medium", "high", "xhigh", "max"]
             .map(str::to_owned)
             .to_vec()
@@ -848,8 +847,8 @@ mod tests {
     #[test]
     fn hidden_legacy_models_are_scoped_to_codex_oauth() {
         let codex_legacy = model_config(
-            "gpt-5.6-sol".into(),
-            "gpt-5.6-sol",
+            "gpt-6-astra".into(),
+            "gpt-6-astra",
             512_000,
             false,
             Path::new("/config/me/codex/auth.json"),
@@ -857,8 +856,8 @@ mod tests {
         let mut custom_same_name = codex_legacy.clone();
         custom_same_name.provider = ProviderType::OpenaiCompatible;
         let codex_current = model_config(
-            "gpt-5.6-sol-512k".into(),
-            "gpt-5.6-sol",
+            "gpt-6-astra-512k".into(),
+            "gpt-6-astra",
             512_000,
             false,
             Path::new("/config/me/codex/auth.json"),
@@ -881,7 +880,12 @@ mod tests {
                 .collect::<Vec<_>>(),
             MODEL_NAMES
         );
-        assert_eq!(models.len(), 34);
+        assert_eq!(models.len(), 28);
+        assert!(
+            models
+                .iter()
+                .all(|model| !model.model.starts_with("gpt-5.6-"))
+        );
         assert!(
             models
                 .iter()
@@ -897,6 +901,11 @@ mod tests {
             assert_eq!(models[0].output_token_reservation(Some("unset")), 0);
             assert_eq!(models[1].output_token_reservation(Some("unset")), 0);
             assert_eq!(models[2].output_token_reservation(Some("unset")), 128_000);
+            assert_eq!(
+                models[2].capabilities.context_window
+                    - models[2].output_token_reservation(Some("unset")),
+                872_000
+            );
             assert!(models.iter().all(|model| model.model == models[0].model));
         }
         assert!(models[MODEL_NAMES.len()..].iter().all(|model| {
@@ -905,49 +914,19 @@ mod tests {
                 && !model.reserve_output_context
         }));
         assert!(models.iter().all(|model| model.parameters.is_empty()));
-        assert!(
-            models[0]
-                .capabilities
-                .reasoning_efforts
-                .contains(&"ultra".to_owned())
-        );
-        assert!(
-            !models[6]
-                .capabilities
-                .reasoning_efforts
-                .contains(&"ultra".to_owned())
-        );
-        assert!(
-            !models[12]
-                .capabilities
-                .reasoning_efforts
-                .contains(&"ultra".to_owned())
-        );
-        assert!(
-            !models[15]
-                .capabilities
-                .reasoning_efforts
-                .contains(&"ultra".to_owned())
-        );
-        assert!(
-            !models[18]
-                .capabilities
-                .reasoning_efforts
-                .contains(&"ultra".to_owned())
-        );
-        for api_model in ["gpt-6.2-sol", "gpt-6.2-astra"] {
+        for api_model in BASE_MODEL_NAMES {
             let variants = models
                 .iter()
                 .filter(|model| model.model == api_model)
                 .collect::<Vec<_>>();
-            assert_eq!(variants.len(), 3);
-            assert!(!is_legacy_model_name(api_model));
+            let legacy = is_legacy_model_name(api_model);
+            assert_eq!(variants.len(), if legacy { 4 } else { 3 });
+            let mut expected = vec!["unset", "low", "medium", "high", "xhigh", "max"];
+            if !matches!(api_model, "gpt-6-sol" | "gpt-6.1-sol" | "gpt-6-luna") {
+                expected.push("ultra");
+            }
             for variant in variants {
-                assert!(!is_hidden_legacy_model(variant));
-                assert_eq!(
-                    variant.capabilities.reasoning_efforts,
-                    ["unset", "low", "medium", "high", "xhigh", "max", "ultra"]
-                );
+                assert_eq!(variant.capabilities.reasoning_efforts, expected);
             }
         }
         assert!(models.iter().all(|model| {
@@ -991,8 +970,8 @@ mod tests {
             effort_parameters: Default::default(),
         };
         let mut custom_same_name = existing.clone();
-        custom_same_name.name = "gpt-5.6-sol".into();
-        custom_same_name.model = "custom-gpt-5.6-sol".into();
+        custom_same_name.name = "gpt-6-astra".into();
+        custom_same_name.model = "custom-gpt-6-astra".into();
         let mut global = GlobalConfig {
             version: 1,
             default_model: "default".into(),
@@ -1000,23 +979,23 @@ mod tests {
         };
 
         add_models_if_logged_in_at(&mut global, &path).unwrap();
-        assert_eq!(global.models.len(), 35);
+        assert_eq!(global.models.len(), 29);
         assert!(MODEL_NAMES.iter().all(|name| global.model(name).is_some()));
         assert_eq!(
             global
                 .models
                 .iter()
-                .filter(|model| model.name == "gpt-5.6-sol")
+                .filter(|model| model.name == "gpt-6-astra")
                 .count(),
             1
         );
         assert_eq!(
-            global.model("gpt-5.6-sol").unwrap().provider,
+            global.model("gpt-6-astra").unwrap().provider,
             ProviderType::OpenaiCompatible
         );
         assert_eq!(
-            global.model("gpt-5.6-sol").unwrap().model,
-            "custom-gpt-5.6-sol"
+            global.model("gpt-6-astra").unwrap().model,
+            "custom-gpt-6-astra"
         );
         assert!(
             LEGACY_MODEL_NAMES
@@ -1031,6 +1010,53 @@ mod tests {
                 .all(|model| model.api_key.is_none())
         );
 
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn model_refresh_removes_retired_codex_presets_but_keeps_user_models() {
+        let directory =
+            std::env::temp_dir().join(format!("me-codex-retired-models-{}", std::process::id()));
+        let path = directory.join("auth.json");
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(&path, auth_document(u64::MAX).to_string()).unwrap();
+        let mut custom = model_config("gpt-5.6-sol".into(), "custom-model", 512_000, false, &path);
+        custom.provider = ProviderType::OpenaiCompatible;
+        let private_codex = model_config(
+            "private-codex".into(),
+            "private-model",
+            512_000,
+            false,
+            &path,
+        );
+        let mut global = GlobalConfig {
+            version: 1,
+            default_model: custom.name.clone(),
+            models: vec![custom.clone(), private_codex],
+        };
+        for name in RETIRED_MODEL_NAMES {
+            global
+                .models
+                .push(model_config(name.into(), name, 512_000, false, &path));
+        }
+        for _ in 0..2 {
+            add_models_if_logged_in_at(&mut global, &path).unwrap();
+            assert_eq!(global.models.len(), 30);
+            assert_eq!(
+                global.model("gpt-5.6-sol").unwrap().provider,
+                ProviderType::OpenaiCompatible
+            );
+            assert_eq!(global.model("gpt-5.6-sol").unwrap().model, custom.model);
+            assert!(global.model("private-codex").is_some());
+            assert!(
+                global
+                    .models
+                    .iter()
+                    .filter(|model| model.provider == ProviderType::CodexOauth)
+                    .all(|model| !RETIRED_MODEL_NAMES.contains(&model.name.as_str()))
+            );
+            assert!(MODEL_NAMES.iter().all(|name| global.model(name).is_some()));
+        }
         fs::remove_dir_all(directory).unwrap();
     }
 

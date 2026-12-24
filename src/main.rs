@@ -1180,10 +1180,10 @@ mod tests {
 
     #[test]
     fn model_list_keeps_custom_legacy_names_and_hides_only_codex_aliases() {
-        let custom_same_name = model_config("gpt-5.6-sol", &["unset"]);
-        let mut codex_legacy = model_config("gpt-5.6-terra", &["unset"]);
+        let custom_same_name = model_config("gpt-6-astra", &["unset"]);
+        let mut codex_legacy = model_config("gpt-6-sol", &["unset"]);
         codex_legacy.provider = me::config::ProviderType::CodexOauth;
-        let mut codex_current = model_config("gpt-5.6-luna-512k", &["unset"]);
+        let mut codex_current = model_config("gpt-6.3-astra-512k", &["unset"]);
         codex_current.provider = me::config::ProviderType::CodexOauth;
         let global = GlobalConfig {
             version: 1,
@@ -1191,11 +1191,11 @@ mod tests {
             models: vec![custom_same_name, codex_legacy, codex_current],
         };
 
-        let names = model_list_rows(&global, Some("gpt-5.6-sol"))
+        let names = model_list_rows(&global, Some("gpt-6-astra"))
             .into_iter()
             .map(|row| row.columns[0].clone())
             .collect::<Vec<_>>();
-        assert_eq!(names, ["gpt-5.6-sol", "gpt-5.6-luna-512k"]);
+        assert_eq!(names, ["gpt-6-astra", "gpt-6.3-astra-512k"]);
     }
 
     #[test]

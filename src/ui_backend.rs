@@ -1039,16 +1039,24 @@ mod tests {
     fn ui_models_keep_custom_legacy_names_and_hide_only_codex_aliases() {
         let directory = workspace();
         let mut custom_same_name = model();
-        custom_same_name.name = "gpt-5.6-sol".into();
-        custom_same_name.model = "custom-gpt-5.6-sol".into();
+        custom_same_name.name = "gpt-6-astra".into();
+        custom_same_name.model = "custom-gpt-6-astra".into();
         let mut codex_legacy = model();
-        codex_legacy.name = "gpt-5.6-terra".into();
-        codex_legacy.model = "gpt-5.6-terra".into();
+        codex_legacy.name = "gpt-6-sol".into();
+        codex_legacy.model = "gpt-6-sol".into();
         codex_legacy.provider = ProviderType::CodexOauth;
+        let mut codex_current = model();
+        codex_current.name = "gpt-6.3-astra-1000k".into();
+        codex_current.model = "gpt-6.3-astra".into();
+        codex_current.provider = ProviderType::CodexOauth;
         let mut local = config();
         local.model = custom_same_name.name.clone();
-        let workspace =
-            Workspace::open(&directory, local, vec![custom_same_name, codex_legacy]).unwrap();
+        let workspace = Workspace::open(
+            &directory,
+            local,
+            vec![custom_same_name, codex_legacy, codex_current],
+        )
+        .unwrap();
         let (backend, commands) = workspace_ui_ports(workspace);
 
         let names = backend
@@ -1058,7 +1066,7 @@ mod tests {
             .iter()
             .map(|model| model.name.clone())
             .collect::<Vec<_>>();
-        assert_eq!(names, ["gpt-5.6-sol"]);
+        assert_eq!(names, ["gpt-6-astra", "gpt-6.3-astra-1000k"]);
 
         drop(commands);
         drop(backend);
