@@ -374,6 +374,24 @@ me-image-gallery figcaption { display: flex; justify-content: flex-end; gap: 8px
 .image-viewer-stage { display: flex; flex: 1; flex-direction: column; align-items: center; justify-content: center; gap: 12px; min-height: 0; padding: 12px; overflow: hidden; overscroll-behavior: contain; }
 .image-viewer-stage img { display: block; width: 100%; height: 100%; min-height: 0; object-fit: contain; }
 .image-viewer [hidden] { display: none; }
+.tool-diff { min-width: 0; max-width: calc(100% - 22px); margin: 10px 0 8px 22px; overflow: hidden; border: 1px solid var(--border); border-radius: 8px; background: var(--panel); cursor: default; }
+.tool-diff-header { display: flex; align-items: center; gap: 10px; min-width: 0; padding: 8px 10px; border-bottom: 1px solid var(--border); background: var(--panel-2); font-size: 12px; }
+.tool-diff-path { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.tool-diff-change { flex: 0 0 auto; color: var(--dim); font-size: 11px; }
+.tool-diff-stats { display: flex; flex: 0 0 auto; gap: 8px; color: var(--muted); font: 12px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.diff-added { color: var(--green); }
+.diff-removed { color: var(--red); }
+.tool-diff-scroll { max-height: 260px; overflow: auto; overscroll-behavior: contain; user-select: text; -webkit-user-select: text; }
+.tool-diff-lines { width: max-content; min-width: 100%; border-collapse: collapse; color: var(--text); font: 12px/20px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: pre; tab-size: 4; }
+.tool-diff-lines td { height: 20px; padding: 0; border: 0; vertical-align: top; }
+.tool-diff-lines .diff-number { width: 1%; min-width: 4ch; padding: 0 7px; text-align: right; color: var(--dim); background: color-mix(in srgb, var(--muted) 5%, transparent); user-select: none; -webkit-user-select: none; }
+.tool-diff-lines .diff-sign { width: 2ch; padding: 0 6px; user-select: none; -webkit-user-select: none; }
+.tool-diff-lines .diff-code { padding-right: 14px; }
+.diff-add { background: color-mix(in srgb, var(--green) 14%, var(--panel)); }
+.diff-remove { background: color-mix(in srgb, var(--red) 14%, var(--panel)); }
+.tool-diff-lines .diff-hunk td { padding: 3px 10px; color: var(--muted); background: color-mix(in srgb, var(--accent) 9%, var(--panel)); }
+.tool-diff-lines .diff-note td { padding: 4px 10px; color: var(--dim); font-style: italic; }
+
 .tool-details { margin: 7px 0 2px 22px; padding: 10px 12px 12px; border: 1px solid var(--border); border-radius: 9px; background: var(--panel); color: var(--muted); cursor: default; font: 13px/1.55 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 .tool-section + .tool-section { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border); }
 .tool-section-title { margin-bottom: 8px; color: var(--text); font-family: var(--font-sans); font-size: 12px; font-weight: 750; letter-spacing: .08em; }

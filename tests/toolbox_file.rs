@@ -3525,3 +3525,241 @@ fn explicit_encoding_handles_ambiguity_and_unrepresentable_text_never_mutates() 
     toolbox.finish();
     fs::remove_dir_all(workspace).unwrap();
 }
+
+fn assert_recorded_diff_applies(
+    workspace: &Path,
+    path: &str,
+    before: Option<&[u8]>,
+    after: Option<&[u8]>,
+    result: &Value,
+) {
+    assert_eq!(result["type"], "result", "{result}");
+    let diff = &result["output"]["diff"];
+    assert_eq!(diff["kind"], "text");
+    assert_eq!(diff["path"], path);
+    let target = workspace.join(path);
+    if let Some(bytes) = before {
+        fs::write(&target, bytes).unwrap();
+    } else {
+        fs::remove_file(&target).unwrap();
+    }
+    let mut git = Command::new("git")
+        .args(["apply", "--no-index", "-"])
+        .current_dir(workspace)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    git.stdin
+        .take()
+        .unwrap()
+        .write_all(diff["patch"].as_str().unwrap().as_bytes())
+        .unwrap();
+    let applied = git.wait_with_output().unwrap();
+    assert!(
+        applied.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&applied.stderr),
+        diff["patch"]
+    );
+    if let Some(bytes) = after {
+        assert_eq!(fs::read(&target).unwrap(), bytes);
+    } else {
+        assert!(!target.exists());
+    }
+}
+
+#[test]
+fn file_diffs_record_actual_create_edit_append_replace_delete_and_apply_without_git_repository() {
+    let workspace = temporary_workspace();
+    let script = generated_file_toolbox(&workspace);
+    let mut toolbox = ToolboxProcess::start(&workspace, &script);
+    let created = toolbox.execute(
+        "Create",
+        json!({"path":"sample.txt","content":"first\nold\nlast\n"}),
+    );
+    assert_eq!(created["output"]["diff"]["added"], 3);
+    assert_recorded_diff_applies(
+        &workspace,
+        "sample.txt",
+        None,
+        Some(b"first\nold\nlast\n"),
+        &created,
+    );
+    let edited = toolbox.execute(
+        "Edit",
+        json!({"path":"sample.txt","edits":[
+            {"operation":"insert","before_line":3,"new_lines":["inserted"]},
+            {"operation":"replace","start_line":2,"end_line":2,"new_lines":["new"]}
+        ]}),
+    );
+    assert_eq!(edited["output"]["diff"]["added"], 2);
+    assert_eq!(edited["output"]["diff"]["removed"], 1);
+    assert_recorded_diff_applies(
+        &workspace,
+        "sample.txt",
+        Some(b"first\nold\nlast\n"),
+        Some(b"first\nnew\ninserted\nlast\n"),
+        &edited,
+    );
+    let read = toolbox.execute("Read", json!({"path":"sample.txt"}));
+    let replaced = toolbox.execute("Replace", json!({"path":"sample.txt","expected_hash":read["output"]["hash"],"content":"without newline"}));
+    assert_recorded_diff_applies(
+        &workspace,
+        "sample.txt",
+        Some(b"first\nnew\ninserted\nlast\n"),
+        Some(b"without newline"),
+        &replaced,
+    );
+    let appended = toolbox.execute(
+        "Append",
+        json!({"path":"sample.txt","expected_hash":replaced["output"]["hash"],"content":" plus\n"}),
+    );
+    assert!(
+        appended["output"]["diff"]["patch"]
+            .as_str()
+            .unwrap()
+            .contains("\\ No newline at end of file")
+    );
+    assert_recorded_diff_applies(
+        &workspace,
+        "sample.txt",
+        Some(b"without newline"),
+        Some(b"without newline plus\n"),
+        &appended,
+    );
+    let deleted = toolbox.execute(
+        "Delete",
+        json!({"path":"sample.txt","expected_hash":appended["output"]["hash"]}),
+    );
+    assert_eq!(deleted["output"]["diff"]["change"], "deleted");
+    assert_recorded_diff_applies(
+        &workspace,
+        "sample.txt",
+        Some(b"without newline plus\n"),
+        None,
+        &deleted,
+    );
+    assert!(
+        created["output"]["diff"]["patch"]
+            .as_str()
+            .unwrap()
+            .contains("+old\n")
+    );
+    assert!(!workspace.join(".git").exists());
+    toolbox.finish();
+    fs::remove_dir_all(workspace).unwrap();
+}
+
+#[test]
+fn file_diffs_preserve_encoding_crlf_empty_files_and_binary_operations() {
+    let workspace = temporary_workspace();
+    let script = generated_file_toolbox(&workspace);
+    let mut toolbox = ToolboxProcess::start(&workspace, &script);
+    let created = toolbox.execute(
+        "Create",
+        json!({"path":"unicode.txt","content":"旧行\r\n","encoding":"utf-16-le","bom":true}),
+    );
+    let replaced = toolbox.execute("Replace", json!({"path":"unicode.txt","expected_hash":created["output"]["hash"],"content":"新行\r\n"}));
+    assert_eq!(
+        fs::read(workspace.join("unicode.txt")).unwrap(),
+        utf16_le("新行\r\n", true)
+    );
+    assert!(
+        replaced["output"]["diff"]["patch"]
+            .as_str()
+            .unwrap()
+            .contains("-旧行\r\n+新行\r\n")
+    );
+    let deleted = toolbox.execute(
+        "Delete",
+        json!({"path":"unicode.txt","expected_hash":replaced["output"]["hash"]}),
+    );
+    assert_eq!(deleted["output"]["diff"]["kind"], "text");
+    let empty = toolbox.execute("Create", json!({"path":"empty.txt","content":""}));
+    assert_eq!(empty["output"]["diff"]["change"], "created");
+    assert_eq!(empty["output"]["diff"]["added"], 0);
+    let removed = toolbox.execute(
+        "Delete",
+        json!({"path":"empty.txt","expected_hash":empty["output"]["hash"]}),
+    );
+    assert_eq!(removed["output"]["diff"]["removed"], 0);
+    fs::write(
+        workspace.join("binary.dat"),
+        b"\x89PNG\r\n\x1a\n\x00\xff\x01",
+    )
+    .unwrap();
+    let read = toolbox.execute("ReadBytes", json!({"path":"binary.dat"}));
+    let bytes = toolbox.execute("EditBytes", json!({"path":"binary.dat","expected_hash":read["output"]["hash"],"edits":[{"target_offset":1,"target_length":1,"data":"fe"}]}));
+    assert_eq!(bytes["output"]["diff"]["kind"], "binary");
+    let read = toolbox.execute("ReadBytes", json!({"path":"binary.dat"}));
+    let removed = toolbox.execute(
+        "Delete",
+        json!({"path":"binary.dat","expected_hash":read["output"]["hash"]}),
+    );
+    assert_eq!(removed["output"]["diff"]["kind"], "binary");
+    assert!(
+        removed["output"]["diff"]["patch"]
+            .as_str()
+            .unwrap()
+            .contains("Binary files")
+    );
+    toolbox.finish();
+    fs::remove_dir_all(workspace).unwrap();
+}
+
+#[test]
+fn file_diffs_are_complete_for_large_changes_and_absent_on_failed_mutations() {
+    let workspace = temporary_workspace();
+    let script = generated_file_toolbox(&workspace);
+    let mut toolbox = ToolboxProcess::start(&workspace, &script);
+    let old = (0..4_000)
+        .map(|i| format!("old line {i}\n"))
+        .collect::<String>();
+    let new = (0..4_000)
+        .map(|i| format!("new line {i}\n"))
+        .collect::<String>();
+    let created = toolbox.execute("Create", json!({"path":"large.txt","content":old}));
+    let failed = toolbox.execute(
+        "Replace",
+        json!({"path":"large.txt","expected_hash":"00000000","content":"wrong"}),
+    );
+    assert_eq!(failed["type"], "error");
+    assert!(failed.get("output").is_none());
+    assert_eq!(
+        fs::read_to_string(workspace.join("large.txt")).unwrap(),
+        old
+    );
+    let replaced = toolbox.execute(
+        "Replace",
+        json!({"path":"large.txt","expected_hash":created["output"]["hash"],"content":new}),
+    );
+    let diff = &replaced["output"]["diff"];
+    assert_eq!(diff["added"], 4_000);
+    assert_eq!(diff["removed"], 4_000);
+    let patch = diff["patch"].as_str().unwrap();
+    assert!(patch.len() > 32 * 1024);
+    assert!(patch.contains("-old line 3999\n"));
+    assert!(patch.contains("+new line 3999\n"));
+    assert_recorded_diff_applies(
+        &workspace,
+        "large.txt",
+        Some(old.as_bytes()),
+        Some(new.as_bytes()),
+        &replaced,
+    );
+    let deleted = toolbox.execute(
+        "Delete",
+        json!({"path":"large.txt","expected_hash":replaced["output"]["hash"]}),
+    );
+    assert_eq!(deleted["output"]["diff"]["removed"], 4_000);
+    assert!(
+        deleted["output"]["diff"]["patch"]
+            .as_str()
+            .unwrap()
+            .contains("-new line 3999\n")
+    );
+    toolbox.finish();
+    fs::remove_dir_all(workspace).unwrap();
+}

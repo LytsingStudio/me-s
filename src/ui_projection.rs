@@ -2524,4 +2524,38 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn full_file_diffs_survive_disk_reopen_and_ui_projection_without_source_files() {
+        let path = std::env::temp_dir().join(format!("me-ui-file-diff-{}.edb", std::process::id()));
+        let patch = "+complete historical diff\n".repeat(20_000);
+        let detail = serde_json::json!({"path":"already-deleted.txt","diff":{
+            "kind":"text","change":"deleted","path":"already-deleted.txt",
+            "added":0,"removed":20_000,"patch":patch,
+        }})
+        .to_string();
+        let mut edb = EventDataBase::open(&path).unwrap();
+        let prompt = edb.append_user_prompt("delete").unwrap();
+        let api = edb.append_api_requesting(prompt).unwrap();
+        let call = edb
+            .append_tool_call(api, prompt, "delete-call", "File.Delete", "{}")
+            .unwrap();
+        edb.append_api_state(api, prompt, crate::event::ApiState::Completed, "")
+            .unwrap();
+        edb.append_tool_result(call, ToolResultState::Succeeded, None, &detail)
+            .unwrap();
+        drop(edb);
+        let reopened = EventDataBase::open(&path).unwrap();
+        let data = ProjectionData::from_events(reopened.events()).unwrap();
+        let tool = data
+            .messages
+            .iter()
+            .find_map(UiPartProjection::tool)
+            .unwrap();
+        assert_eq!(tool.result.as_ref().unwrap().detail, detail);
+        let value: Value = serde_json::from_str(&tool.result.as_ref().unwrap().detail).unwrap();
+        assert_eq!(value["diff"]["patch"], patch);
+        drop(reopened);
+        std::fs::remove_file(path).unwrap();
+    }
 }

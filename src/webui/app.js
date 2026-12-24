@@ -3046,6 +3046,8 @@ function renderEmptyTranscript(container) {
 function estimateTranscriptMessageHeight(message, _index, width = elements.transcriptContent?.clientWidth || 742) {
   if (!messageIsVisible(message)) return 0;
   if (message.kind === "tool") {
+    const diff = MeToolPresenters.fileDiff(message.tool.name, toolPresentationOutput(message.tool));
+    if (diff) return 51 + 44 + (diff.kind === "binary" ? 40 : Math.min(260, Math.max(40, (diff.added + diff.removed + 6) * 20)));
     const files = MeToolPresenters.fileAttachments(message.tool.name, toolPresentationOutput(message.tool));
     if (files.length) return 51 + 18 + files.length * 64 + (files.length - 1) * 8;
     const images = MeToolPresenters.imageAttachments(message.tool.name, toolPresentationOutput(message.tool));
@@ -3370,7 +3372,7 @@ function isToolLikeKind(kind) {
 
 function bindToolCard(card) {
   const toggle = (event) => {
-    if (event?.target?.closest?.(".tool-details, .tool-files")) return;
+    if (event?.target?.closest?.(".tool-details, .tool-files, .tool-diff")) return;
     if (window.getSelection()?.toString()) return;
     const key = `${state.selectedAgent}:${card.dataset.toolCard}`;
     if (state.expandedTools.has(key)) state.expandedTools.delete(key); else state.expandedTools.add(key);
@@ -3390,7 +3392,7 @@ function bindToolCard(card) {
     toggle(event);
   });
   card.addEventListener("keydown", (event) => {
-    if (event.target?.closest?.(".tool-files")) return;
+    if (event.target?.closest?.(".tool-files, .tool-diff")) return;
     if (event.key === "Enter" || event.key === " ") { event.preventDefault(); toggle(event); }
   });
 }
@@ -3556,12 +3558,31 @@ async function downloadToolFile(button) {
   }
 }
 
+function toolDiffHtml(tool) {
+  return MeToolPresenters.renderFileDiff(
+    MeToolPresenters.fileDiff(tool.name, toolPresentationOutput(tool)), tool.result?.finished ?? "",
+  );
+}
+
+function updateToolDiff(node, tool) {
+  const existing = node.querySelector(":scope > .tool-diff");
+  const diff = MeToolPresenters.fileDiff(tool.name, toolPresentationOutput(tool));
+  if (!diff) { existing?.remove(); return; }
+  if (existing?.dataset.diffRevision === String(tool.result.finished)) return;
+  const template = document.createElement("template");
+  template.innerHTML = MeToolPresenters.renderFileDiff(diff, tool.result.finished);
+  const replacement = template.content.firstElementChild;
+  if (existing) existing.replaceWith(replacement);
+  else node.insertBefore(replacement, node.querySelector(":scope > .tool-details"));
+}
+
 function renderToolCard(tool, followsTool = false) {
   const view = toolCardView(tool);
   return `<div class="tool-card ${view.status} ${view.expanded ? "expanded" : ""} ${followsTool ? "follows-tool" : ""}" data-tool-card="${escapeAttr(tool.id)}" role="button" tabindex="0" aria-expanded="${view.expanded}">
     <div class="tool-header"><span class="tool-marker">●</span><span class="tool-name" title="${escapeAttr(tool.name)}">${escapeHtml(view.title)}</span><span class="tool-brief">${escapeHtml(view.brief)}</span><span class="tool-time"${view.runningStarted == null ? "" : ` data-running-started="${view.runningStarted}"`}>${escapeHtml(view.time)}</span></div>
     ${toolImageGalleryHtml(tool)}
     ${toolFileCardsHtml(tool)}
+    ${toolDiffHtml(tool)}
     ${view.details ? MeToolPresenters.renderDetails(view.details) : ""}
   </div>`;
 }
@@ -3597,6 +3618,7 @@ function updateToolCardNode(node, tool, followsTool = node.classList.contains("f
   else time.dataset.runningStarted = String(view.runningStarted);
   updateToolImageGallery(node, tool);
   updateToolFileCards(node, tool);
+  updateToolDiff(node, tool);
   const details = node.querySelector(":scope > .tool-details");
   if (!view.expanded) {
     details?.remove();

@@ -278,4 +278,71 @@ describe("shared WebUI tool presenters", () => {
     expect(memory.outputBlocks[0].title).toBe("记忆已更新");
     expect(memory.outputBlocks[0].rows[0].kind).toBe("记忆");
   });
+
+  test("diff cards are conditional on successful supported tool results and preserve legacy output", () => {
+    const diff = {path:"a.txt",kind:"text",change:"modified",added:1,removed:1,patch:"@@ -1 +1 @@\n-old\n+new\n"};
+    for (const name of ["File.Create", "File.Edit", "File.EditBytes", "File.Append", "File.Replace", "File.Delete"]) {
+      expect(presenters.fileDiff(name, succeeded({diff}))).toBe(diff);
+      expect(presenters.fileDiff(name, succeeded({path:"a.txt"}))).toBeNull();
+      expect(presenters.fileDiff(name, {result:{state:"Failed",value:{diff}}})).toBeNull();
+    }
+    expect(presenters.fileDiff("Terminal.Interact", succeeded({diff}))).toBeNull();
+    expect(presenters.fileDiff("File.Edit", undefined)).toBeNull();
+    expect(presenters.fileDiff("File.Edit", succeeded({diff:{...diff,added:-1}}))).toBeNull();
+    expect(presenters.renderFileDiff(null)).toBe("");
+  });
+
+  test("Git style diffs render hunks, old/new line numbers, signs, missing newlines and escaped text", () => {
+    const patch = "diff --git a/test b/test\n--- a/test\n+++ b/test\n@@ -10,2 +10,2 @@\n context\n-<old>\n+<script>bad()</script>\n\\ No newline at end of file\n@@ -30 +30 @@\n-+++literal\n++++literal\n";
+    const html = presenters.renderFileDiff({path:'<file>.txt',kind:"text",change:"modified",added:2,removed:2,patch}, 42);
+    expect(html).toContain('data-diff-revision="42"');
+    expect(html).toContain('class="diff-hunk"');
+    expect(html).toContain('class="diff-add"');
+    expect(html).toContain('class="diff-remove"');
+    expect(html).toContain('class="diff-number">10</td>');
+    expect(html).toContain('class="diff-number">11</td>');
+    expect(html).toContain('class="diff-number">30</td>');
+    expect(html).toContain('&lt;script&gt;bad()&lt;/script&gt;');
+    expect(html).not.toContain('<script>');
+    expect(html).toContain('No newline at end of file');
+    expect(html).toContain('+++literal');
+    expect(html).toContain('&lt;file&gt;.txt');
+  });
+
+  test("large diff cards retain the final changed line and use bounded internal scrolling", () => {
+    const patch = "@@ -0,0 +1,4000 @@\n" + Array.from({length:4000}, (_, i) => `+line ${i}\n`).join("");
+    const html = presenters.renderFileDiff({path:"large.txt",kind:"text",change:"created",added:4000,removed:0,patch});
+    expect(html).toContain('line 3999');
+    expect(html.match(/class="diff-add"/g)).toHaveLength(4000);
+    const css = readFileSync(join(import.meta.dir, "../src/webui/style.css"), "utf8");
+    expect(css).toMatch(/\.tool-diff-scroll\s*\{[^}]*max-height:\s*260px;[^}]*overflow:\s*auto/);
+    const app = readFileSync(join(import.meta.dir, "../src/webui/app.js"), "utf8");
+    expect(app).toContain('${toolDiffHtml(tool)}');
+    expect(app).toContain('updateToolDiff(node, tool);');
+    expect(app).toContain('.tool-details, .tool-files, .tool-diff');
+  });
+
+  test("binary and empty file changes are explicitly represented", () => {
+    const binary = presenters.renderFileDiff({path:"data.bin",kind:"binary",change:"deleted",added:null,removed:null,patch:"Binary files a/data.bin and /dev/null differ\n"});
+    expect(binary).toContain('二进制文件');
+    expect(binary).toContain('删除文件');
+    expect(binary).not.toContain('diff-add"');
+    for (const change of ["created", "deleted", "modified"]) {
+      const html = presenters.renderFileDiff({path:"empty.txt",kind:"text",change,added:0,removed:0,patch:""});
+      expect(html).toContain(({created:"已创建空文件",deleted:"已删除空文件",modified:"无内容变化"})[change]);
+    }
+  });
+
+  test("updating the same immutable diff result does not rebuild the scrolled subtree", () => {
+    const app = readFileSync(join(import.meta.dir, "../src/webui/app.js"), "utf8");
+    const fn = app.slice(app.indexOf('function updateToolDiff('), app.indexOf('function renderToolCard('));
+    const update = new Function('MeToolPresenters', 'toolPresentationOutput', 'document', `${fn}; return updateToolDiff;`)(
+      presenters, (tool) => tool.output, {createElement(){ throw new Error('unchanged diff must retain its DOM'); }},
+    );
+    const existing = {dataset:{diffRevision:"42"},scrollTop:85,scrollLeft:30};
+    const diff = {path:"a",kind:"text",change:"modified",added:1,removed:0,patch:"@@ -0,0 +1 @@\n+new\n"};
+    update({querySelector:() => existing}, {name:"File.Edit",result:{finished:42},output:succeeded({diff})});
+    expect(existing.scrollTop).toBe(85);
+    expect(existing.scrollLeft).toBe(30);
+  });
 });

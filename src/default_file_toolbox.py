@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import contextlib
 import fnmatch
+import difflib
 import hashlib
 import json
 import os
@@ -1657,7 +1658,7 @@ def atomic_replace(path: Path, content: bytes, mode: int) -> None:
             temporary.unlink()
 
 
-def atomic_create(path: Path, content: bytes) -> None:
+def atomic_create(path: Path, content: bytes) -> int:
     descriptor, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.me-", dir=path.parent)
     temporary = Path(temporary_name)
     try:
@@ -1676,6 +1677,7 @@ def atomic_create(path: Path, content: bytes) -> None:
                 f"destination already exists: {relative_path(path)}",
                 tip="Please choose a new destination, or inspect the existing path before deciding what to do.",
             ) from exc
+        return 0o666 & ~current_umask
     finally:
         with contextlib.suppress(FileNotFoundError):
             temporary.unlink()
@@ -2163,6 +2165,45 @@ def execute_stat(data: dict[str, Any]) -> dict[str, Any]:
     return output
 
 
+def file_diff(path: Path, before: str | None, after: str | None, binary: bool = False) -> dict[str, Any]:
+    logical = relative_path(path)
+    def label(prefix: str) -> str:
+        value = prefix + logical
+        return json.dumps(value, ensure_ascii=False) if re.search(r'[\s"\\]', value) else value
+    old = "/dev/null" if before is None else label("a/")
+    new = "/dev/null" if after is None else label("b/")
+    header = f"diff --git {label('a/')} {label('b/')}\n"
+    change = "created" if before is None else "deleted" if after is None else "modified"
+    binary = binary or "\x00" in (before or "") or "\x00" in (after or "")
+    if binary:
+        return {"path": logical, "kind": "binary", "change": change,
+                "added": None, "removed": None,
+                "patch": header + f"Binary files {old} and {new} differ\n"}
+    # Git lines end at LF; keep CR and missing final newlines in the recorded patch.
+    def lines(text: str) -> list[str]:
+        parts = text.split("\n")
+        return [part + "\n" for part in parts[:-1]] + ([parts[-1]] if parts[-1] else [])
+    body = list(difflib.unified_diff(lines(before or ""), lines(after or ""), old, new, n=3))[2:]
+    added = sum(line.startswith("+") for line in body)
+    removed = sum(line.startswith("-") for line in body)
+    patch = [header, f"--- {old}\n+++ {new}\n"]
+    for line in body:
+        patch.append(line if line.endswith("\n") else line + "\n\\ No newline at end of file\n")
+    return {"path": logical, "kind": "text", "change": change,
+            "added": added, "removed": removed, "patch": "".join(patch)}
+
+
+def byte_file_diff(path: Path, before: bytes | None, after: bytes | None) -> dict[str, Any]:
+    try:
+        old = decode_text_bytes(before, relative_path(path)) if before is not None else None
+        new = decode_text_bytes(after, relative_path(path), old.encoding if old else "auto") if after is not None else None
+        return file_diff(path, old.text if old else None, new.text if new else None)
+    except ToolError:
+        # Display metadata must not reject an otherwise valid byte edit or deletion.
+        return file_diff(path, "" if before is not None else None,
+                         "" if after is not None else None, binary=True)
+
+
 def mutation_result(
     path: Path,
     operation: str,
@@ -2222,9 +2263,11 @@ def execute_create(data: dict[str, Any]) -> dict[str, Any]:
                 f"destination already exists: {logical}",
                 tip="Please choose a new path, or inspect the existing file before deciding whether to edit or replace it.",
             )
-        atomic_create(path, content)
+        diff = file_diff(path, None, text)
+        mode = atomic_create(path, content)
+        diff["patch"] = diff["patch"].replace("\n", f"\nnew file mode {0o100000 | mode:06o}\n", 1)
         clear_edit_scope(path)
-    return mutation_result(path, "created", None, content, encoding, 1.0, bom)
+    return {**mutation_result(path, "created", None, content, encoding, 1.0, bom), "diff": diff}
 
 
 def split_patch_lines(patch: str) -> list[str]:
@@ -2689,6 +2732,7 @@ def execute_edit(data: dict[str, Any]) -> dict[str, Any]:
             updated_text, document.encoding, document.bom, logical
         )
         mode = path.stat().st_mode
+        diff = file_diff(path, document.text, updated_text)
         verify_hash(path, scope.content_hash)
         atomic_replace(path, updated, mode)
         clear_edit_scope(path)
@@ -2704,6 +2748,7 @@ def execute_edit(data: dict[str, Any]) -> dict[str, Any]:
     output.pop("hash")
     output.update(
         {
+            "diff": diff,
             "edit_results": [
                 dict(
                     {
@@ -2842,6 +2887,7 @@ def execute_edit_bytes(data: dict[str, Any]) -> dict[str, Any]:
         pieces.append(raw[cursor:])
         updated = b"".join(pieces)
         mode = path.stat().st_mode
+        diff = byte_file_diff(path, raw, updated)
         verify_hash(path, expected)
         atomic_replace(path, updated, mode)
         clear_edit_scope(path)
@@ -2863,6 +2909,7 @@ def execute_edit_bytes(data: dict[str, Any]) -> dict[str, Any]:
         ],
         "previous_size": original_size,
         "size": len(updated),
+        "diff": diff,
         "tip": EDIT_BYTES_TIP,
     }
 
@@ -2879,6 +2926,7 @@ def execute_append(data: dict[str, Any]) -> dict[str, Any]:
         previous = verify_content_hash(document.raw, expected)
         appended = encode_text(appended_text, document.encoding, b"", logical)
         updated = document.raw + appended
+        diff = file_diff(path, document.text, document.text + appended_text)
         verify_hash(path, expected)
         atomic_replace(path, updated, path.stat().st_mode)
         clear_edit_scope(path)
@@ -2892,6 +2940,7 @@ def execute_append(data: dict[str, Any]) -> dict[str, Any]:
         document.bom,
     )
     output["appended_bytes"] = len(appended)
+    output["diff"] = diff
     return output
 
 
@@ -2907,10 +2956,11 @@ def execute_replace(data: dict[str, Any]) -> dict[str, Any]:
         previous = verify_content_hash(document.raw, expected)
         updated = encode_text(text, document.encoding, document.bom, logical)
         mode = path.stat().st_mode
+        diff = file_diff(path, document.text, text)
         verify_hash(path, expected)
         atomic_replace(path, updated, mode)
         clear_edit_scope(path)
-    return mutation_result(
+    return {**mutation_result(
         path,
         "replaced",
         previous,
@@ -2918,7 +2968,7 @@ def execute_replace(data: dict[str, Any]) -> dict[str, Any]:
         document.encoding,
         document.confidence,
         document.bom,
-    )
+    ), "diff": diff}
 
 
 def execute_copy(data: dict[str, Any]) -> dict[str, Any]:
@@ -2984,7 +3034,12 @@ def execute_delete(data: dict[str, Any]) -> dict[str, Any]:
     with mutation_lock():
         path = existing_path(logical)
         require_regular_file(path, logical, True)
-        deleted_hash = verify_hash(path, expected)
+        raw = path.read_bytes()
+        deleted_hash = verify_content_hash(raw, expected)
+        diff = byte_file_diff(path, raw, None)
+        mode = stat.S_IMODE(path.stat().st_mode)
+        diff["patch"] = diff["patch"].replace("\n", f"\ndeleted file mode {0o100000 | mode:06o}\n", 1)
+        verify_hash(path, expected)
         try:
             path.unlink()
         except OSError as exc:
@@ -2995,6 +3050,7 @@ def execute_delete(data: dict[str, Any]) -> dict[str, Any]:
         "operation": "deleted",
         "deleted_hash": deleted_hash,
         "exists": False,
+        "diff": diff,
     }
 
 

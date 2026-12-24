@@ -1262,6 +1262,47 @@
     });
   }
 
+  const DIFF_TOOLS = new Set(["File.Create", "File.Edit", "File.EditBytes", "File.Append", "File.Replace", "File.Delete"]);
+
+  function fileDiff(name, output) {
+    if (!DIFF_TOOLS.has(name) || !resultSucceeded(output)) return null;
+    const diff = resultValue(output)?.diff;
+    if (!diff || !["text", "binary"].includes(diff.kind) || typeof diff.path !== "string" || typeof diff.patch !== "string") return null;
+    if (diff.kind === "text" && (!Number.isSafeInteger(diff.added) || diff.added < 0 || !Number.isSafeInteger(diff.removed) || diff.removed < 0)) return null;
+    return diff;
+  }
+
+  function renderFileDiff(diff, revision = "") {
+    if (!diff) return "";
+    let oldLine = 0, newLine = 0, inHunk = false;
+    const rows = [];
+    const lines = diff.patch.split("\n");
+    if (lines.at(-1) === "") lines.pop();
+    for (const line of lines) {
+      const hunk = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
+      if (hunk) {
+        oldLine = Number(hunk[1]); newLine = Number(hunk[2]); inHunk = true;
+        rows.push(`<tr class="diff-hunk"><td colspan="4">${escapeHtml(line)}</td></tr>`);
+        continue;
+      }
+      if (!inHunk && /^(diff --git |--- |\+\+\+ )/.test(line)) continue;
+      const sign = line[0];
+      if (inHunk && [" ", "+", "-"].includes(sign)) {
+        const oldNumber = sign === "+" ? "" : oldLine++;
+        const newNumber = sign === "-" ? "" : newLine++;
+        const kind = sign === "+" ? "add" : sign === "-" ? "remove" : "context";
+        rows.push(`<tr class="diff-${kind}"><td class="diff-number">${oldNumber}</td><td class="diff-number">${newNumber}</td><td class="diff-sign">${sign}</td><td class="diff-code">${escapeHtml(line.slice(1).replaceAll("\r", "␍"))}</td></tr>`);
+      } else {
+        rows.push(`<tr class="diff-note"><td colspan="4">${escapeHtml(line)}</td></tr>`);
+      }
+    }
+    const change = ({ created: "新增文件", deleted: "删除文件", modified: "文件修改" })[diff.change] || "文件修改";
+    const stats = diff.kind === "binary" ? "二进制文件" : `<span class="diff-added">+${diff.added}</span><span class="diff-removed">−${diff.removed}</span>`;
+    if (!rows.length) rows.push(`<tr class="diff-note"><td colspan="4">${diff.change === "created" ? "已创建空文件" : diff.change === "deleted" ? "已删除空文件" : "无内容变化"}</td></tr>`);
+    return `<section class="tool-diff" data-diff-revision="${escapeHtml(revision)}"><header class="tool-diff-header"><span class="tool-diff-path" title="${escapeHtml(diff.path)}">${escapeHtml(diff.path)}</span><span class="tool-diff-change">${change}</span><span class="tool-diff-stats">${stats}</span></header><div class="tool-diff-scroll" tabindex="0" role="region" aria-label="文件差异"><table class="tool-diff-lines"><tbody>${rows.join("")}</tbody></table></div></section>`;
+  }
+
+
   const missing = KNOWN_TOOLS.filter((name) => !registry.has(name));
   if (missing.length) throw new Error(`missing tool presenters: ${missing.join(", ")}`);
 
@@ -1275,6 +1316,8 @@
     renderDetails,
     imageAttachments,
     fileAttachments,
+    fileDiff,
+    renderFileDiff,
     safeJson,
   });
 })();

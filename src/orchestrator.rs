@@ -7441,7 +7441,7 @@ fn structured_tool_result_value(
         "state": result.state.to_string(),
         "exit_code": result.exit_code,
     });
-    let detail = if result.detail.is_empty() {
+    let mut detail = if result.detail.is_empty() {
         None
     } else {
         Some(
@@ -7449,6 +7449,19 @@ fn structured_tool_result_value(
                 .unwrap_or_else(|_| Value::String(result.detail.clone())),
         )
     };
+    if matches!(
+        tool_name,
+        "File.Create"
+            | "File.Edit"
+            | "File.EditBytes"
+            | "File.Append"
+            | "File.Replace"
+            | "File.Delete"
+    ) && let Some(object) = detail.as_mut().and_then(Value::as_object_mut)
+    {
+        // Keep complete display diffs in the EDB/UI, not in model tool results.
+        object.remove("diff");
+    }
     if let Some(detail) = &detail {
         result_value
             .as_object_mut()
@@ -14127,6 +14140,50 @@ for line in sys.stdin:
             })
             .unwrap();
         assert_eq!(persisted.detail, raw_detail);
+    }
+
+    #[test]
+    fn file_display_diffs_remain_complete_in_records_but_do_not_enter_model_results() {
+        let detail = json!({"path":"sample.txt","operation":"edited","diff":{
+            "kind":"text","patch":"+complete historical change\n".repeat(20_000),
+        }});
+        let result = ToolCallResultEvent {
+            id: 2,
+            timestamp_ms: 2,
+            tool_call_id: 1,
+            state: ToolResultState::Succeeded,
+            exit_code: None,
+            detail: serde_json::to_string(&detail).unwrap(),
+        };
+        let original = result.detail.clone();
+        let catalog = ToolboxCatalog::native_for_test();
+        for name in [
+            "File.Create",
+            "File.Edit",
+            "File.EditBytes",
+            "File.Append",
+            "File.Replace",
+            "File.Delete",
+        ] {
+            let value = structured_tool_result_value(&catalog, name, Vec::new(), &result).unwrap();
+            assert_eq!(
+                value["result"]["detail"],
+                json!({"path":"sample.txt","operation":"edited"})
+            );
+            assert_eq!(value["truncate"], false);
+            assert_eq!(result.detail, original);
+        }
+        let other = structured_tool_result_value(
+            &catalog,
+            "Custom.Tool",
+            Vec::new(),
+            &ToolCallResultEvent {
+                detail: json!({"diff":"custom output"}).to_string(),
+                ..result
+            },
+        )
+        .unwrap();
+        assert_eq!(other["result"]["detail"]["diff"], "custom output");
     }
 
     #[test]
